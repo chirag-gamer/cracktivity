@@ -5,6 +5,7 @@
 //! `ai.enabled = false` kills the sidecar and the commands refuse to run.
 
 pub mod chat;
+pub mod errors;
 pub mod manager;
 pub mod models;
 pub mod prompts;
@@ -118,6 +119,10 @@ impl AiState {
 
     pub fn model_downloaded(&self, tier: Tier) -> bool {
         manager::is_downloaded(&self.model_dir, self.model_pin(tier))
+    }
+
+    pub fn engine_present(&self) -> bool {
+        Sidecar::exe_path(&self.resource_dir).exists()
     }
 
     /// The local engine, spawning the sidecar if needed (FR-21/22 path).

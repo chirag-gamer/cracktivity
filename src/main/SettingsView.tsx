@@ -1,14 +1,11 @@
 /**
- * Settings (Phase 4/5/8): Jan-inspired AI Model Providers & Custom Endpoints
- * (Local llama.cpp + OpenAI, Anthropic, xAI, OpenRouter, Mistral, Groq,
- * Gemini, Hugging Face, ChatGPT OAuth, and unlimited custom OpenAI/Anthropic
- * endpoints), Default/Writing/Fallback model routing, live `/models`
- * discovery, diagnostic error & GitHub issue reporting, MCP permissions,
- * custom accessible dropdowns (`UiSelect`), and storage/network diagnostics.
+ * Settings (Phase 4/5/9): canonical section order:
+ * Appearance -> General -> AI -> MCP -> Diagnostics.
  */
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Dialog,
+  DialogActions,
   DialogBody,
   DialogContent,
   DialogSurface,
@@ -17,43 +14,84 @@ import {
   Text,
 } from "@fluentui/react-components";
 import {
-  AlertTriangle,
-  Bot,
-  Bug,
-  Check,
-  Copy,
-  ExternalLink,
-  Eye,
-  EyeOff,
-  History,
-  KeyRound,
-  Pencil,
-  Plus,
-  RefreshCw,
-  Settings,
-  Sparkles,
-  Trash2,
-  Wrench,
-  X,
-} from "lucide-react";
+  IconAdd,
+  IconAlert,
+  IconBot,
+  IconBug,
+  IconCheck,
+  IconColor,
+  IconCompose,
+  IconCopy,
+  IconDiagnostics,
+  IconDismiss,
+  IconEdit,
+  IconExternal,
+  IconEye,
+  IconEyeOff,
+  IconHardDrive,
+  IconInbox,
+  IconKeyboard,
+  IconMail,
+  IconPerson,
+  IconPlug,
+  IconSettings,
+  IconShield,
+  IconSparkle,
+  IconSplitVertical,
+  IconSync,
+  IconTrash,
+  IconWarning,
+  IconWrench,
+} from "../shared/icons";
 import { ipc } from "../shared/ipc";
 import { S } from "../shared/strings";
 import { BadgePill, IconButton, UiButton, UiSelect, UiSwitch } from "../shared/ui";
-import { useThemeChoice, type ThemeChoice } from "../shared/theme";
+import { AccountsSettings } from "./settings/AccountsSettings";
+import { AppearanceSettings } from "./settings/AppearanceSettings";
+import { LayoutSettings } from "./settings/LayoutSettings";
+import { ReadingSettings } from "./settings/ReadingSettings";
+import { ComposeSettings } from "./settings/ComposeSettings";
+import { InboxRulesSettings } from "./settings/InboxRulesSettings";
+import { NotificationsSettings } from "./settings/NotificationsSettings";
+import { KeyboardSettings } from "./settings/KeyboardSettings";
+import { PrivacySettings } from "./settings/PrivacySettings";
+import { McpSettings } from "./settings/McpSettings";
+import { DataSettings } from "./settings/DataSettings";
+import { AboutSettings } from "./settings/AboutSettings";
 import {
-  KEYMAP_SCHEMES,
-  readKeymapScheme,
-  writeKeymapScheme,
-  type KeymapScheme,
-} from "./keymap";
-import type { AiStatus, AuditRow, LogLine } from "../shared/types";
+  ACCOUNT_COLOR_PALETTE,
+  type AccountDraft,
+  type SettingsSectionProps,
+} from "./settings/types";
+import type {
+  AccountSummary,
+  AccountUnreadDiag,
+  AiStatus,
+  AuditRow,
+  LogLine,
+  McpInfo,
+  ModelInfo,
+} from "../shared/types";
+import {
+  SETTINGS_REGISTRY,
+  type SettingsDisclosureId,
+  type SettingsSectionId,
+} from "./settingsRegistry";
+
+export interface SettingsFocusTarget {
+  selector: string;
+  section?: SettingsSectionId;
+  expandDisclosure?: SettingsDisclosureId;
+  nonce: number;
+}
 
 const TIERS = ["low", "mid", "high"] as const;
-const MCP_CLIENTS = ["claude_desktop", "claude_code", "codex", "cursor"] as const;
 
 export interface ProviderModelItem {
   id: string;
-  capabilities: ("tools" | "vision")[];
+  contextLength?: number | null;
+  maxOutputTokens?: number | null;
+  capabilities: ("tools" | "vision" | "reasoning")[];
 }
 
 export interface AiProviderDefinition {
@@ -61,6 +99,7 @@ export interface AiProviderDefinition {
   name: string;
   apiFormat: "openai" | "anthropic";
   baseUrl: string;
+  allowInsecureHttp?: boolean;
   apiKeysUrl?: string;
   docsUrl?: string;
   docsLabel?: string;
@@ -73,9 +112,9 @@ export interface AiProviderDefinition {
   monogram: string;
 }
 
-export function inferModelCapabilities(modelId: string): ("tools" | "vision")[] {
+export function inferModelCapabilities(modelId: string): ("tools" | "vision" | "reasoning")[] {
   const lower = modelId.toLowerCase();
-  const caps: ("tools" | "vision")[] = ["tools"];
+  const caps: ("tools" | "vision" | "reasoning")[] = ["tools"];
   if (
     lower.includes("claude-3") ||
     lower.includes("claude-4") ||
@@ -97,7 +136,42 @@ export function inferModelCapabilities(modelId: string): ("tools" | "vision")[] 
   ) {
     caps.push("vision");
   }
+  if (
+    lower.startsWith("o1") ||
+    lower.startsWith("o3") ||
+    lower.startsWith("o4") ||
+    lower.includes("-r1") ||
+    lower.includes("thinking") ||
+    lower.includes("reasoning")
+  ) {
+    caps.push("reasoning");
+  }
   return caps;
+}
+
+function normalizeModelCapabilities(
+  modelId: string,
+  rawCaps?: readonly string[],
+): ("tools" | "vision" | "reasoning")[] {
+  const set = new Set<"tools" | "vision" | "reasoning">(inferModelCapabilities(modelId));
+  for (const c of rawCaps ?? []) {
+    if (c === "tools" || c === "vision" || c === "reasoning") {
+      set.add(c);
+    }
+  }
+  return Array.from(set);
+}
+
+function isHttpUrl(url: string): boolean {
+  return /^http:\/\//i.test(url.trim());
+}
+
+function isLocalhostHttp(url: string): boolean {
+  return /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/[^\s]*)?$/i.test(url.trim());
+}
+
+function isUnencryptedRemoteHttp(url: string): boolean {
+  return isHttpUrl(url) && !isLocalhostHttp(url);
 }
 
 function modelsFromIds(ids: string[]): ProviderModelItem[] {
@@ -125,8 +199,8 @@ export const PREDEFINED_PROVIDERS: ReadonlyArray<AiProviderDefinition> = [
       "gpt-4o-mini",
       "o3-mini",
     ]),
-    accentBg: "rgba(16, 163, 127, 0.18)",
-    accentFg: "#10a37f",
+    accentBg: "var(--accent-tint)",
+    accentFg: "var(--accent-fg)",
     monogram: "OA",
   },
   {
@@ -149,8 +223,8 @@ export const PREDEFINED_PROVIDERS: ReadonlyArray<AiProviderDefinition> = [
       "claude-3-5-haiku-20241022",
       "claude-3-haiku-20240307",
     ]),
-    accentBg: "rgba(217, 119, 87, 0.20)",
-    accentFg: "#d97757",
+    accentBg: "var(--bg-selected)",
+    accentFg: "var(--fg-primary)",
     monogram: "AI",
   },
   {
@@ -169,8 +243,8 @@ export const PREDEFINED_PROVIDERS: ReadonlyArray<AiProviderDefinition> = [
       "grok-2-latest",
       "grok-2-vision-1212",
     ]),
-    accentBg: "rgba(148, 163, 184, 0.18)",
-    accentFg: "#e2e8f0",
+    accentBg: "var(--bg-selected)",
+    accentFg: "var(--fg-primary)",
     monogram: "X",
   },
   {
@@ -189,8 +263,8 @@ export const PREDEFINED_PROVIDERS: ReadonlyArray<AiProviderDefinition> = [
       "deepseek/deepseek-r1:free",
       "qwen/qwen3-30b-a3b:free",
     ]),
-    accentBg: "rgba(99, 102, 241, 0.18)",
-    accentFg: "#818cf8",
+    accentBg: "var(--accent-tint)",
+    accentFg: "var(--accent-fg)",
     monogram: "OR",
   },
   {
@@ -213,8 +287,8 @@ export const PREDEFINED_PROVIDERS: ReadonlyArray<AiProviderDefinition> = [
       "ministral-3b-latest",
       "open-mistral-nemo",
     ]),
-    accentBg: "rgba(249, 115, 22, 0.18)",
-    accentFg: "#fb923c",
+    accentBg: "var(--bg-selected)",
+    accentFg: "var(--fg-primary)",
     monogram: "M",
   },
   {
@@ -237,8 +311,8 @@ export const PREDEFINED_PROVIDERS: ReadonlyArray<AiProviderDefinition> = [
       "llama-3.2-90b-vision-preview",
       "llama-3.2-11b-vision-preview",
     ]),
-    accentBg: "rgba(239, 68, 68, 0.18)",
-    accentFg: "#f87171",
+    accentBg: "var(--accent-tint)",
+    accentFg: "var(--accent-fg)",
     monogram: "G",
   },
   {
@@ -260,9 +334,9 @@ export const PREDEFINED_PROVIDERS: ReadonlyArray<AiProviderDefinition> = [
       "gemini-1.5-flash",
       "gemma-3-27b-it",
     ]),
-    accentBg: "rgba(59, 130, 246, 0.18)",
-    accentFg: "#60a5fa",
-    monogram: "✦",
+    accentBg: "var(--accent-tint)",
+    accentFg: "var(--accent-fg)",
+    monogram: "GM",
   },
   {
     id: "huggingface",
@@ -279,8 +353,8 @@ export const PREDEFINED_PROVIDERS: ReadonlyArray<AiProviderDefinition> = [
       "deepseek-ai/DeepSeek-R1-0528",
       "deepseek-ai/DeepSeek-V3-0324",
     ]),
-    accentBg: "rgba(234, 179, 8, 0.18)",
-    accentFg: "#facc15",
+    accentBg: "var(--bg-selected)",
+    accentFg: "var(--fg-primary)",
     monogram: "HF",
   },
 ];
@@ -289,6 +363,7 @@ type StoredProviderPatch = {
   name?: string;
   apiFormat?: "openai" | "anthropic";
   baseUrl?: string;
+  allowInsecureHttp?: boolean;
   enabled?: boolean;
   custom?: boolean;
   defaultModel?: string;
@@ -314,9 +389,11 @@ function mergeProvidersConfig(
         ? { id: m, capabilities: inferModelCapabilities(m) }
         : {
             id: m.id,
+            contextLength: m.contextLength ?? undefined,
+            maxOutputTokens: m.maxOutputTokens ?? undefined,
             capabilities:
               Array.isArray(m.capabilities) && m.capabilities.length > 0
-                ? m.capabilities
+                ? normalizeModelCapabilities(m.id, m.capabilities)
                 : inferModelCapabilities(m.id),
           },
     );
@@ -329,8 +406,9 @@ function mergeProvidersConfig(
     return {
       ...preset,
       baseUrl: patch?.baseUrl?.trim() || preset.baseUrl,
+      allowInsecureHttp: Boolean(patch?.allowInsecureHttp),
       apiFormat: patch?.apiFormat ?? preset.apiFormat,
-      enabled: patch?.enabled ?? ( preset.enabled || hasKey ),
+      enabled: patch?.enabled ?? (preset.enabled || hasKey),
       defaultModel:
         patch?.defaultModel ||
         models[0]?.id ||
@@ -350,12 +428,13 @@ function mergeProvidersConfig(
       name,
       apiFormat: patch.apiFormat === "anthropic" ? "anthropic" : "openai",
       baseUrl: patch.baseUrl?.trim() || "https://api.openai.com/v1",
+      allowInsecureHttp: Boolean(patch.allowInsecureHttp),
       enabled: patch.enabled ?? true,
       custom: true,
       defaultModel: patch.defaultModel || models[0]?.id || "gpt-4o-mini",
       models,
-      accentBg: "rgba(139, 92, 246, 0.18)",
-      accentFg: "#a78bfa",
+      accentBg: "var(--accent-tint)",
+      accentFg: "var(--accent-fg)",
       monogram: name.slice(0, 2).toUpperCase(),
     });
   }
@@ -372,6 +451,7 @@ function serializeProvidersConfig(
       name: p.name,
       apiFormat: p.apiFormat,
       baseUrl: p.baseUrl,
+      allowInsecureHttp: Boolean(p.allowInsecureHttp),
       enabled: p.enabled,
       custom: Boolean(p.custom),
       defaultModel: p.defaultModel || p.models[0]?.id,
@@ -381,26 +461,165 @@ function serializeProvidersConfig(
   return out;
 }
 
-export function SettingsView() {
+const SETTINGS_TABS: ReadonlyArray<{
+  id: SettingsSectionId;
+  label: string;
+  subtitle: string;
+}> = [
+  {
+    id: "accounts",
+    label: S.settingsAccounts,
+    subtitle: "Display name, tile color, initials, signatures, sync frequency, and account status.",
+  },
+  {
+    id: "appearance",
+    label: S.settingsAppearance,
+    subtitle: "Theme palettes, list density, zoom, avatars, preview lines, and motion.",
+  },
+  {
+    id: "layout",
+    label: S.settingsLayout,
+    subtitle: "Split-view preset, reading pane placement, conversation grouping, and reset.",
+  },
+  {
+    id: "reading",
+    label: S.settingsReading,
+    subtitle: "Mark-as-read delay, remote image loading, dark adapt, and tracker blocking.",
+  },
+  {
+    id: "compose",
+    label: S.settingsCompose,
+    subtitle: "Undo Send delay, reply quote placement, Reply all default, and templates.",
+  },
+  {
+    id: "inbox_rules",
+    label: S.settingsInboxRules,
+    subtitle: "Follow-up timing, snooze defaults, arrival rules, and sender screener.",
+  },
+  {
+    id: "notifications",
+    label: S.settingsNotifications,
+    subtitle: "Configure Windows toast notifications, quiet hours, VIP senders, and privacy.",
+  },
+  {
+    id: "keyboard",
+    label: S.settingsKeyboard,
+    subtitle: "Shortcut master toggle, keymap scheme, global panel hotkey, and cheat sheet.",
+  },
+  {
+    id: "privacy",
+    label: S.settingsPrivacy,
+    subtitle: "Allowed network endpoints, tracker updates, session logs, and cache cleanup.",
+  },
+  {
+    id: "ai",
+    label: S.settingsAi,
+    subtitle: "Manage local on-device models, ChatGPT sign-in, and API providers.",
+  },
+  {
+    id: "mcp",
+    label: S.settingsMcp,
+    subtitle: "Connect local coding agents with read-only defaults and explicit send approval.",
+  },
+  {
+    id: "data",
+    label: S.settingsData,
+    subtitle: "Storage usage, server search, .mbox export, encrypted DB backup, and mailto.",
+  },
+  {
+    id: "about",
+    label: S.settingsAbout,
+    subtitle: "Application version, signed update checks, and open-source notices.",
+  },
+];
+
+function tabIcon(id: SettingsSectionId) {
+  switch (id) {
+    case "accounts":
+      return <IconPerson size={16} />;
+    case "appearance":
+      return <IconColor size={16} />;
+    case "layout":
+      return <IconSplitVertical size={16} />;
+    case "reading":
+      return <IconMail size={16} />;
+    case "compose":
+      return <IconCompose size={16} />;
+    case "inbox_rules":
+      return <IconInbox size={16} />;
+    case "notifications":
+      return <IconAlert size={16} />;
+    case "keyboard":
+      return <IconKeyboard size={16} />;
+    case "privacy":
+      return <IconShield size={16} />;
+    case "ai":
+      return <IconSparkle size={16} />;
+    case "mcp":
+      return <IconPlug size={16} />;
+    case "data":
+      return <IconHardDrive size={16} />;
+    case "about":
+      return <IconDiagnostics size={16} />;
+  }
+}
+
+export function SettingsView({
+  open = true,
+  onClose,
+  focusTarget = null,
+  onClearFocusTarget,
+}: {
+  open?: boolean;
+  onClose?: () => void;
+  focusTarget?: SettingsFocusTarget | null;
+  onClearFocusTarget?: () => void;
+} = {}) {
+  const [activeTab, setActiveTab] = useState<SettingsSectionId>("appearance");
+  const lastFocusedRef = useRef<HTMLElement | null>(null);
+  const prevOpenRef = useRef(false);
+  if (open && !prevOpenRef.current && typeof document !== "undefined") {
+    const el = document.activeElement;
+    if (
+      el instanceof HTMLElement &&
+      !el.closest('[data-testid="settings-view"]')
+    ) {
+      lastFocusedRef.current = el;
+    }
+  }
+  useEffect(() => {
+    prevOpenRef.current = open;
+  }, [open]);
+
+  const handleClose = useCallback(() => {
+    const restore = lastFocusedRef.current;
+    onClose?.();
+    if (restore && restore.isConnected) {
+      requestAnimationFrame(() => restore.focus());
+    }
+  }, [onClose]);
   const [chatgptBusy, setChatgptBusy] = useState(false);
   const [chatgptError, setChatgptError] = useState<string | null>(null);
+  const [chatgptModels, setChatgptModels] = useState<string[]>([
+    "gpt-4.1-mini",
+    "gpt-4.1",
+    "gpt-4o-mini",
+    "gpt-4o",
+  ]);
   const [ai, setAi] = useState<AiStatus | null>(null);
   const [settings, setSettings] = useState<Record<string, unknown>>({});
   const [audit, setAudit] = useState<AuditRow[]>([]);
+  const [mcpAuditOpen, setMcpAuditOpen] = useState(false);
+  const [mcpInfo, setMcpInfo] = useState<McpInfo | null>(null);
   const [downloadNote, setDownloadNote] = useState<string | null>(null);
-  const [registerNote, setRegisterNote] = useState<string | null>(null);
   const [keys, setKeys] = useState<Record<string, string>>({});
   const [hosts, setHosts] = useState<string[] | null>(null);
+  const [unreadDiag, setUnreadDiag] = useState<AccountUnreadDiag[] | null>(null);
   const [storage, setStorage] = useState<{ db_bytes: number; models_bytes: number } | null>(null);
   const [logs, setLogs] = useState<LogLine[]>([]);
-  const [logsCleared, setLogsCleared] = useState(false);
-  const [pruneNote, setPruneNote] = useState<string | null>(null);
-  const [hotkey, setHotkey] = useState("");
-  const [hotkeyNote, setHotkeyNote] = useState<string | null>(null);
-  const [keymap, setKeymap] = useState<KeymapScheme>(() => readKeymapScheme());
-  const { choice, setChoice } = useThemeChoice();
+  const [diagLogsOpen, setDiagLogsOpen] = useState(false);
 
-  // Jan-style Provider Settings Drawer/Modal & Custom Provider Dialog states
+  // Provider Settings Drawer/Modal & Custom Provider Dialog states
   const [activeProviderId, setActiveProviderId] = useState<string | null>(null);
   const [keyRevealed, setKeyRevealed] = useState(false);
   const [keyCopied, setKeyCopied] = useState(false);
@@ -419,44 +638,178 @@ export function SettingsView() {
   const [newModelIdInput, setNewModelIdInput] = useState("");
   const [editingModelId, setEditingModelId] = useState<string | null>(null);
   const [editingModelDraft, setEditingModelDraft] = useState("");
+  const [baseUrlDraft, setBaseUrlDraft] = useState("");
+  const settingEpochRef = useRef(0);
+  const settingsRef = useRef<Record<string, unknown>>({});
+  settingsRef.current = settings;
 
   // Add Custom Provider Dialog (`+ Add Provider`)
   const [addProviderOpen, setAddProviderOpen] = useState(false);
   const [customName, setCustomName] = useState("");
   const [customFormat, setCustomFormat] = useState<"openai" | "anthropic">("openai");
   const [customBaseUrl, setCustomBaseUrl] = useState("");
+  const [customAllowHttp, setCustomAllowHttp] = useState(false);
   const [customApiKey, setCustomApiKey] = useState("");
   const [customInitialModel, setCustomInitialModel] = useState("");
   const [customError, setCustomError] = useState<string | null>(null);
+  const [httpConfirmTarget, setHttpConfirmTarget] = useState<null | "custom" | { providerId: string }>(null);
+  const [accountsList, setAccountsList] = useState<AccountSummary[]>([]);
+  const [accountDrafts, setAccountDrafts] = useState<Record<number, AccountDraft>>({});
 
   const reload = useCallback(() => {
-    ipc.aiStatus().then(setAi).catch(() => {});
-    ipc.getSettings().then(setSettings).catch(() => {});
-    ipc.mcpAuditTail(50).then(setAudit).catch(() => {});
-    ipc.diagnosticsHosts().then(setHosts).catch(() => {});
-    ipc.storageUsage().then(setStorage).catch(() => {});
+    const startEpoch = settingEpochRef.current;
+    ipc
+      .aiStatus()
+      .then((status) => {
+        setAi(status);
+        if (status?.chatgpt_email) {
+          ipc
+            .aiFetchModels("chatgpt", "")
+            .then((models: ModelInfo[]) => {
+              if (Array.isArray(models) && models.length > 0) {
+                setChatgptModels(models.map((m) => m.id));
+              }
+            })
+            .catch(() => {});
+        }
+      })
+      .catch(() => {});
+    ipc
+      .listAccounts()
+      .then((accs) => {
+        const list = Array.isArray(accs) ? accs : [];
+        setAccountsList(list);
+        setAccountDrafts((prev) => {
+          const next = { ...prev };
+          for (const a of list) {
+            next[a.id] = {
+              display_name: a.display_name ?? "",
+              color: a.color ?? ACCOUNT_COLOR_PALETTE[0],
+              initials: a.initials ?? "",
+              signature: a.signature ?? "",
+            };
+          }
+          return next;
+        });
+      })
+      .catch(() => {});
+    ipc
+      .getSettings()
+      .then((s) => {
+        if (settingEpochRef.current === startEpoch) {
+          setSettings(s && typeof s === "object" ? s : {});
+        }
+      })
+      .catch(() => {});
+    ipc
+      .diagnosticsHosts()
+      .then((h) => setHosts(Array.isArray(h) ? h : []))
+      .catch(() => {});
+    ipc
+      .diagnosticsUnread()
+      .then((u) => setUnreadDiag(Array.isArray(u) ? u : []))
+      .catch(() => {});
+    ipc
+      .storageUsage()
+      .then((st) =>
+        setStorage(st && typeof st === "object" ? st : null),
+      )
+      .catch(() => {});
+    ipc
+      .mcpInfo()
+      .then((info) => {
+        if (info && typeof info === "object") setMcpInfo(info);
+      })
+      .catch(() => {});
   }, []);
 
   const reloadLogs = useCallback(() => {
-    ipc.diagnosticsLogs().then(setLogs).catch(() => {});
+    ipc
+      .diagnosticsLogs()
+      .then((rows) => setLogs(Array.isArray(rows) ? rows : []))
+      .catch(() => {});
+  }, []);
+
+  const reloadAudit = useCallback(() => {
+    ipc
+      .mcpAuditTail(50)
+      .then((rows) => setAudit(Array.isArray(rows) ? rows : []))
+      .catch(() => {});
   }, []);
 
   useEffect(() => {
     reload();
+  }, [reload]);
+
+  useEffect(() => {
+    if (!open || activeTab !== "mcp" || !mcpAuditOpen) return;
+    reloadAudit();
+  }, [open, activeTab, mcpAuditOpen, reloadAudit]);
+
+  useEffect(() => {
+    if (!open || activeTab !== "privacy" || !diagLogsOpen) return;
     reloadLogs();
     const t = setInterval(reloadLogs, 3000);
     return () => clearInterval(t);
-  }, [reload, reloadLogs]);
+  }, [open, activeTab, diagLogsOpen, reloadLogs]);
+
+  // Direct jump routing from TopSearchBar (#in:settings): switch to the target
+  // tab, expand collapsed disclosures when requested, scroll into view, focus,
+  // and briefly highlight the matched control row.
+  useEffect(() => {
+    if (!focusTarget || !open) return;
+    const registryHit = SETTINGS_REGISTRY.find(
+      (entry) => entry.focusSelector === focusTarget.selector,
+    );
+    const targetSection = focusTarget.section ?? registryHit?.section;
+    if (targetSection) {
+      setActiveTab(targetSection);
+    }
+    if (focusTarget.expandDisclosure === "mcp-audit") {
+      setMcpAuditOpen(true);
+    } else if (focusTarget.expandDisclosure === "diag-logs") {
+      setDiagLogsOpen(true);
+    }
+    const timer = window.setTimeout(() => {
+      const el = document.querySelector(
+        focusTarget.selector,
+      ) as HTMLElement | null;
+      if (el) {
+        el.scrollIntoView?.({ block: "center" });
+        el.focus?.();
+        const row = el.closest(".settings-row-item") as HTMLElement | null;
+        el.classList.add("is-setting-highlight");
+        row?.classList.add("is-setting-highlight");
+        window.setTimeout(() => {
+          el.classList.remove("is-setting-highlight");
+          row?.classList.remove("is-setting-highlight");
+        }, 1800);
+      }
+      onClearFocusTarget?.();
+    }, 80);
+    return () => window.clearTimeout(timer);
+  }, [focusTarget, open, onClearFocusTarget]);
 
   const set = (key: string, value: unknown) => {
+    settingEpochRef.current += 1;
+    const nextSnapshot = { ...settingsRef.current, [key]: value };
+    settingsRef.current = nextSnapshot;
     const done = ipc.setSetting(key, value).catch(() => {});
-    setSettings((s) => ({ ...s, [key]: value }));
+    setSettings(nextSnapshot);
     return done;
+  };
+
+  const enableAiMaster = () => {
+    settingEpochRef.current += 1;
+    setAi((prev) => (prev ? { ...prev, enabled: true } : prev));
+    void ipc.aiSetEnabled(true).catch(() => {});
   };
 
   const bool = (key: string) => settings[key] === true;
   const str = (key: string) =>
-    typeof settings[key] === "string" ? (settings[key] as string) : "";
+    typeof settingsRef.current[key] === "string"
+      ? (settingsRef.current[key] as string)
+      : "";
 
   const sanitizeEndpointUrl = (raw?: string): string | undefined => {
     if (!raw) return undefined;
@@ -557,6 +910,18 @@ export function SettingsView() {
     [providers, activeProviderId],
   );
 
+  useEffect(() => {
+    setBaseUrlDraft(activeProvider?.baseUrl ?? "");
+    setEditingModelId(null);
+    setEditingModelDraft("");
+  }, [activeProviderId]);
+
+  useEffect(() => {
+    if (activeProvider) {
+      setBaseUrlDraft(activeProvider.baseUrl);
+    }
+  }, [activeProvider?.baseUrl]);
+
   const updateProvider = (
     id: string,
     updater: (prev: AiProviderDefinition) => AiProviderDefinition,
@@ -564,6 +929,14 @@ export function SettingsView() {
   ) => {
     const next = providers.map((p) => (p.id === id ? updater(p) : p));
     saveProviders(next, modelChange);
+  };
+
+  const commitBaseUrlDraft = (provider: AiProviderDefinition): AiProviderDefinition => {
+    const cleaned = baseUrlDraft.trim().replace(/\/+$/, "");
+    if (!cleaned || cleaned === provider.baseUrl) return provider;
+    const updated = { ...provider, baseUrl: cleaned };
+    updateProvider(provider.id, (prev) => ({ ...prev, baseUrl: cleaned }));
+    return updated;
   };
 
   const download = () => {
@@ -586,23 +959,13 @@ export function SettingsView() {
       });
   };
 
-  const saveHotkey = () => {
-    setHotkeyNote(null);
-    ipc
-      .setPanelHotkey(hotkey)
-      .then(() => {
-        setHotkeyNote(S.hotkeySaved);
-        const saved = hotkey.trim() || "ctrl+shift+space";
-        setSettings((s) => ({ ...s, "panel.hotkey": saved }));
-        setHotkey("");
-      })
-      .catch((e) => setHotkeyNote(String(e)));
-  };
-
   const handleSaveProviderKey = async (providerId: string) => {
     const draftKey = (keys[providerId] ?? "").trim();
     try {
       await ipc.aiSetKey(providerId, draftKey || null);
+      if (draftKey) {
+        enableAiMaster();
+      }
       setKeys((k) => ({ ...k, [providerId]: "" }));
       setKeySavedNote(draftKey ? "API key saved to Windows Credential Manager" : "API key cleared");
       setTimeout(() => setKeySavedNote(null), 2500);
@@ -630,24 +993,62 @@ export function SettingsView() {
         p.baseUrl,
         draftKey || null,
         p.apiFormat,
+        Boolean(p.allowInsecureHttp),
       );
       if (discovered.length > 0) {
+        const infoById = new Map(discovered.map((d) => [d.id, d]));
+        const refreshedExisting: ProviderModelItem[] = p.models.map((m) => {
+          const info = infoById.get(m.id);
+          if (!info) return m;
+          return {
+            id: m.id,
+            contextLength: info.context_length ?? m.contextLength,
+            maxOutputTokens: info.max_output_tokens ?? m.maxOutputTokens,
+            capabilities: normalizeModelCapabilities(m.id, info.capabilities),
+          };
+        });
         const existingIds = new Set(p.models.map((m) => m.id));
-        const added = discovered
-          .filter((id) => !existingIds.has(id))
+        const added: ProviderModelItem[] = discovered
+          .filter((info) => !existingIds.has(info.id))
           .slice(0, 25)
-          .map((id) => ({ id, capabilities: inferModelCapabilities(id) }));
-        const mergedModels = [...p.models, ...added];
+          .map((info) => ({
+            id: info.id,
+            contextLength: info.context_length,
+            maxOutputTokens: info.max_output_tokens,
+            capabilities: normalizeModelCapabilities(info.id, info.capabilities),
+          }));
+        const mergedModels = [...refreshedExisting, ...added];
+        const discoveredSet = new Set(discovered.map((d) => d.id));
+        const shouldReplaceDefault =
+          !p.defaultModel ||
+          (!discoveredSet.has(p.defaultModel) &&
+            (Boolean(p.custom) || !p.models.some((m) => m.id === p.defaultModel)));
+        const resolvedDefault = shouldReplaceDefault
+          ? discovered[0]!.id
+          : p.defaultModel;
         updateProvider(p.id, (prev) => ({
           ...prev,
           models: mergedModels,
-          defaultModel: prev.defaultModel || mergedModels[0]?.id,
+          defaultModel: resolvedDefault,
         }));
+        if (str("ai.engine") === p.id) {
+          const curByo = str("ai.byo_model");
+          if (!curByo || !discoveredSet.has(curByo)) {
+            set("ai.byo_model", resolvedDefault);
+          }
+        }
+        if (str("ai.writing_engine") === p.id) {
+          const curWrite = str("ai.writing_model");
+          if (!curWrite || !discoveredSet.has(curWrite)) {
+            set("ai.writing_model", resolvedDefault);
+          }
+        }
         setProviderStatusNote(
           added.length > 0
             ? `Connected · Added ${added.length} new models (${discovered.length} available)`
             : `Connected · ${discovered.length} models verified`,
         );
+        enableAiMaster();
       } else {
         setProviderStatusNote("Endpoint reachable (0 models listed; add model IDs manually)");
       }
@@ -675,9 +1076,12 @@ export function SettingsView() {
     }
     if (
       !/^https:\/\/[^\s]+$/i.test(trimmedUrl) &&
-      !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/[^\s]*)?$/i.test(trimmedUrl)
+      !isLocalhostHttp(trimmedUrl) &&
+      !(customAllowHttp && /^http:\/\/[^\s]+$/i.test(trimmedUrl))
     ) {
-      setCustomError("Base URL must start with https:// (or http://127.0.0.1 for local servers).");
+      setCustomError(
+        "Base URL must start with https:// (or enable Allow unencrypted HTTP for plain http://).",
+      );
       return;
     }
     const slug = `custom_${trimmedName
@@ -695,12 +1099,13 @@ export function SettingsView() {
       name: trimmedName,
       apiFormat: customFormat,
       baseUrl: trimmedUrl,
+      allowInsecureHttp: customAllowHttp,
       enabled: true,
       custom: true,
       defaultModel: firstModel,
       models: [{ id: firstModel, capabilities: inferModelCapabilities(firstModel) }],
-      accentBg: "rgba(139, 92, 246, 0.18)",
-      accentFg: "#a78bfa",
+      accentBg: "var(--accent-tint)",
+      accentFg: "var(--accent-fg)",
       monogram: trimmedName.slice(0, 2).toUpperCase(),
     };
     const next = [...providers, newProvider];
@@ -718,13 +1123,15 @@ export function SettingsView() {
     }
     await set("ai.engine", slug);
     await set("ai.byo_model", firstModel);
-    setAi((prev) => (prev ? { ...prev, engine: slug } : prev));
+    enableAiMaster();
+    setAi((prev) => (prev ? { ...prev, engine: slug, enabled: true } : prev));
     // Refresh ai_status immediately so the provider modal we open below sees
     // the freshly stored key as `supplied` instead of unset until next reload.
     reload();
     setAddProviderOpen(false);
     setCustomName("");
     setCustomBaseUrl("");
+    setCustomAllowHttp(false);
     setCustomApiKey("");
     setCustomInitialModel("");
     setCustomError(null);
@@ -754,11 +1161,13 @@ export function SettingsView() {
       },
     ];
     if (ai?.chatgpt_email) {
-      list.push({
-        value: "chatgpt::gpt-4.1-mini",
-        label: "ChatGPT OAuth · gpt-4.1-mini",
-        badge: "Plan",
-      });
+      for (const m of chatgptModels) {
+        list.push({
+          value: `chatgpt::${m}`,
+          label: `ChatGPT Plan · ${m}`,
+          badge: "Plan",
+        });
+      }
     }
     for (const p of providers) {
       if (!p.enabled) continue;
@@ -771,18 +1180,26 @@ export function SettingsView() {
       }
     }
     return list;
-  }, [providers, ai?.chatgpt_email]);
+  }, [providers, ai?.chatgpt_email, chatgptModels]);
 
   const currentDefaultComposite = useMemo(() => {
     const eng = str("ai.engine") || ai?.engine || "local";
     if (eng === "local") return "local::local";
+    if (eng === "chatgpt") {
+      const mod =
+        str("ai.byo_model") ||
+        ai?.chatgpt_model ||
+        chatgptModels[0] ||
+        "gpt-4.1-mini";
+      return `chatgpt::${mod}`;
+    }
     const mod =
       str("ai.byo_model") ||
       providers.find((p) => p.id === eng)?.defaultModel ||
       providers.find((p) => p.id === eng)?.models[0]?.id ||
       "gpt-4o-mini";
     return `${eng}::${mod}`;
-  }, [ai?.engine, settings, providers]);
+  }, [ai?.engine, ai?.chatgpt_model, chatgptModels, settings, providers]);
 
   const currentWritingComposite = useMemo(() => {
     const wEng = str("ai.writing_engine");
@@ -816,60 +1233,197 @@ export function SettingsView() {
     );
   };
 
+  const currentTabMeta =
+    SETTINGS_TABS.find((t) => t.id === activeTab) ?? SETTINGS_TABS[0]!;
+
+  const sectionProps: SettingsSectionProps = {
+    title: currentTabMeta.label,
+    subtitle: currentTabMeta.subtitle,
+    settings,
+    set: (key, value) => Promise.resolve(set(key, value)),
+    bool,
+    str,
+    accounts: accountsList,
+    accountDrafts,
+    setAccountDrafts,
+    reload,
+    hosts,
+    unreadDiag,
+    storage,
+    audit,
+    logs,
+    mcpInfo,
+    mcpAuditOpen,
+    setMcpAuditOpen,
+    diagLogsOpen,
+    setDiagLogsOpen,
+    reloadLogs,
+  };
+
   return (
-    <div className="pane-list settings" data-testid="settings-view">
-      <header className="settings-page-header">
-        <div>
-          <h2 className="settings-page-title">{S.settings}</h2>
-          <p className="settings-page-subtitle">
-            Configure on-device AI and Jan-style external model providers, custom
-            OpenAI/Anthropic endpoints, MCP agent rules, appearance, and diagnostics.
-          </p>
-        </div>
-      </header>
-
-      <section aria-label={S.settingsAi}>
-        <div className="jan-section-head">
-          <h3>
-            <Bot size={16} />
-            <span>{S.settingsAi}</span>
-          </h3>
-          {ai && (
-            <Switch
-              checked={ai.enabled}
-              label={S.aiMasterSwitch}
-              data-testid="ai-master-switch"
-              onChange={(_, d) => {
-                ipc.aiSetEnabled(d.checked).then(reload).catch(() => {});
-              }}
-            />
-          )}
-        </div>
-
-        {ai && (
-          <>
-            {/* 1. Local AI Model Row (with slide switch + tier + download/delete) */}
-            <div className="jan-card" data-testid="local-ai-card">
-              <div className="jan-card-header">
-                <span className="jan-card-title">Local AI Model (On-Device)</span>
-                <BadgePill variant={ai.model_downloaded ? "success" : "neutral"} size="xs">
-                  <span data-testid="ai-model-state">
-                    {ai.model_downloaded ? S.aiModelReady : S.aiModelDownload}
-                  </span>
-                </BadgePill>
-              </div>
-
-              <div className="jan-provider-row">
-                <div className="jan-provider-left">
-                  <span
-                    className="jan-provider-avatar"
-                    style={{
-                      background: "rgba(59, 130, 246, 0.18)",
-                      color: "#60a5fa",
-                    }}
+    <>
+    <Dialog
+      modalType="modal"
+      open={open}
+      onOpenChange={(_, d) => {
+        if (!d.open && !activeProvider && !addProviderOpen && httpConfirmTarget === null) {
+          handleClose();
+        }
+      }}
+    >
+      <DialogSurface
+        className="settings-modal-surface"
+        backdrop={{ appearance: "dimmed", className: "dialog-blur-backdrop" }}
+        data-testid="settings-view"
+        aria-label={S.settings}
+      >
+        <div className="settings-modal-layout">
+          <aside className="settings-modal-rail">
+            <div className="settings-modal-rail-head">
+              <DialogTitle as="h2" className="settings-modal-rail-title">
+                {S.settings}
+              </DialogTitle>
+            </div>
+            <nav
+              className="settings-modal-nav"
+              role="tablist"
+              aria-orientation="vertical"
+              aria-label="Settings sections"
+            >
+              {SETTINGS_TABS.map((tab) => {
+                const selected = activeTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={selected}
+                    data-testid={`settings-tab-${tab.id}`}
+                    className={`settings-modal-nav-item${selected ? " is-active" : ""}`}
+                    onClick={() => setActiveTab(tab.id)}
                   >
-                    <Bot size={15} />
-                  </span>
+                    <span className="settings-modal-nav-icon" aria-hidden="true">
+                      {tabIcon(tab.id)}
+                    </span>
+                    <span>{tab.label}</span>
+                  </button>
+                );
+              })}
+            </nav>
+            <div className="settings-modal-rail-foot">
+              <span>Encrypted local store · Zero telemetry</span>
+            </div>
+          </aside>
+
+          <div className="settings-modal-main">
+            <button
+              type="button"
+              className="settings-modal-close"
+              aria-label="Close settings"
+              data-testid="settings-close"
+              title="Close (Esc)"
+              onClick={handleClose}
+            >
+              <IconDismiss size={16} />
+            </button>
+
+            <div className="settings-modal-body">
+              {activeTab === "accounts" && <AccountsSettings {...sectionProps} />}
+              {activeTab === "appearance" && <AppearanceSettings {...sectionProps} />}
+              {activeTab === "layout" && <LayoutSettings {...sectionProps} />}
+              {activeTab === "reading" && <ReadingSettings {...sectionProps} />}
+              {activeTab === "compose" && <ComposeSettings {...sectionProps} />}
+              {activeTab === "inbox_rules" && <InboxRulesSettings {...sectionProps} />}
+              {activeTab === "notifications" && <NotificationsSettings {...sectionProps} />}
+              {activeTab === "keyboard" && <KeyboardSettings {...sectionProps} />}
+              {activeTab === "privacy" && <PrivacySettings {...sectionProps} />}
+
+              {activeTab === "ai" && (
+                <section
+                  role="tabpanel"
+                  aria-label={S.settingsAi}
+                  className="settings-page-section"
+                >
+                  <header className="settings-page-header">
+                    <h2 className="settings-page-title">{currentTabMeta.label}</h2>
+                    <p className="settings-page-subtitle">{currentTabMeta.subtitle}</p>
+                  </header>
+
+                  {ai && (
+                    <div className="settings-group-block">
+                      <div className="settings-row-item">
+                        <div className="settings-row-info">
+                          <span className="settings-row-label">{S.aiMasterSwitch}</span>
+                          <span className="settings-row-desc">
+                            Enable thread summaries, draft replies, and compose rewrites.
+                          </span>
+                        </div>
+                        <div className="settings-row-control">
+                          <Switch
+                            checked={ai.enabled}
+                            aria-label={S.aiMasterSwitch}
+                            data-testid="ai-master-switch"
+                            onChange={(_, d) => {
+                              ipc.aiSetEnabled(d.checked).then(reload).catch(() => {});
+                            }}
+                          />
+                        </div>
+                      </div>
+                      {!ai.enabled && (
+                        <div className="jan-inline-warn" role="status" data-testid="ai-disabled-warning">
+                          <span>
+                            AI features are currently disabled. Turn AI on to use Compose drafting, tone rewrites, and summaries.
+                          </span>
+                          <UiButton
+                            size="sm"
+                            variant="primary"
+                            data-testid="ai-turn-on-btn"
+                            onClick={enableAiMaster}
+                          >
+                            Turn AI On
+                          </UiButton>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {ai && (
+                    <>
+                      {/* 1. Local AI Model Row (with slide switch + tier + download/delete) */}
+                      <div className="jan-card" data-testid="local-ai-card">
+                        <div className="jan-card-header">
+                          <span className="jan-card-title">Local AI Model (On-Device)</span>
+                          <BadgePill
+                            variant={
+                              ai.engine_present === false
+                                ? "warning"
+                                : ai.model_downloaded
+                                  ? "success"
+                                  : "neutral"
+                            }
+                            size="xs"
+                          >
+                            <span data-testid="ai-model-state">
+                              {ai.engine_present === false
+                                ? S.aiEngineMissing
+                                : ai.model_downloaded
+                                  ? S.aiModelReady
+                                  : S.aiModelDownload}
+                            </span>
+                          </BadgePill>
+                        </div>
+
+                        <div className="jan-provider-row">
+                          <div className="jan-provider-left">
+                            <span
+                              className="jan-provider-avatar"
+                              style={{
+                                background: "var(--accent-tint)",
+                                color: "var(--accent-fg)",
+                              }}
+                            >
+                              <IconBot size={15} />
+                            </span>
                   <div className="jan-provider-meta">
                     <div className="jan-provider-name">
                       llama.cpp Local Engine ({ai.tier.toUpperCase()} tier)
@@ -951,7 +1505,10 @@ export function SettingsView() {
                     options={engineOptions}
                     onChange={(val) => {
                       set("ai.engine", val);
-                      setAi((prev) => (prev ? { ...prev, engine: val } : prev));
+                      if (val !== "local") enableAiMaster();
+                      setAi((prev) =>
+                        prev ? { ...prev, engine: val, enabled: val !== "local" ? true : prev.enabled } : prev,
+                      );
                     }}
                   />
                 </div>
@@ -982,7 +1539,12 @@ export function SettingsView() {
                       const [engId, modId] = composite.split("::");
                       if (engId) {
                         set("ai.engine", engId);
-                        setAi((prev) => (prev ? { ...prev, engine: engId } : prev));
+                        if (engId !== "local") enableAiMaster();
+                        setAi((prev) =>
+                          prev
+                            ? { ...prev, engine: engId, enabled: engId !== "local" ? true : prev.enabled }
+                            : prev,
+                        );
                       }
                       if (modId && engId !== "local") {
                         set("ai.byo_model", modId);
@@ -1015,6 +1577,7 @@ export function SettingsView() {
                         const [engId, modId] = composite.split("::");
                         set("ai.writing_engine", engId || "same");
                         set("ai.writing_model", modId || "");
+                        enableAiMaster();
                       }
                     }}
                   />
@@ -1060,7 +1623,7 @@ export function SettingsView() {
                 <UiButton
                   variant="secondary"
                   size="sm"
-                  icon={<Plus size={14} />}
+                  icon={<IconAdd size={14} />}
                   data-testid="add-provider-trigger"
                   onClick={() => {
                     setCustomError(null);
@@ -1109,6 +1672,15 @@ export function SettingsView() {
                                 Active Default
                               </BadgePill>
                             )}
+                            {isUnencryptedRemoteHttp(p.baseUrl) && (
+                              <BadgePill
+                                variant="warning"
+                                size="xs"
+                                data-testid={`provider-not-encrypted-${p.id}`}
+                              >
+                                {S.aiNotEncryptedBadge}
+                              </BadgePill>
+                            )}
                           </div>
                           <div className="jan-provider-sub">
                             {p.models.length} Models · <code>{p.baseUrl}</code>
@@ -1131,7 +1703,7 @@ export function SettingsView() {
                               setActiveProviderId(p.id);
                             }}
                           >
-                            <Settings size={15} />
+                            <IconSettings size={15} />
                           </IconButton>
                         )}
                         <UiSwitch
@@ -1144,6 +1716,7 @@ export function SettingsView() {
                               enabled: nextEnabled,
                             }));
                             if (nextEnabled) {
+                              enableAiMaster();
                               setProviderStatusNote(null);
                               setKeySavedNote(null);
                               setActiveProviderId(p.id);
@@ -1164,11 +1737,11 @@ export function SettingsView() {
                     <span
                       className="jan-provider-avatar"
                       style={{
-                        background: "rgba(16, 163, 127, 0.18)",
-                        color: "#10a37f",
+                        background: "var(--accent-tint)",
+                        color: "var(--accent-fg)",
                       }}
                     >
-                      <Sparkles size={14} />
+                      <IconSparkle size={14} />
                     </span>
                     <div className="jan-provider-meta">
                       <div className="jan-provider-name-line">
@@ -1183,23 +1756,45 @@ export function SettingsView() {
                       </div>
                       <div className="jan-provider-sub">
                         {ai.chatgpt_email
-                          ? `${S.aiChatgptConnected} ${ai.chatgpt_email}`
+                          ? `${S.aiChatgptConnected} ${ai.chatgpt_email} · ${S.aiChatgptPlanActive}`
                           : S.aiChatgptHint}
                       </div>
                     </div>
                   </div>
                   <div className="jan-provider-actions">
+                    {ai.chatgpt_email && (
+                      <UiSelect
+                        id="ai-chatgpt-model"
+                        testId="ai-chatgpt-model"
+                        ariaLabel="ChatGPT Plan Model"
+                        value={
+                          str("ai.byo_model") ||
+                          ai.chatgpt_model ||
+                          chatgptModels[0] ||
+                          "gpt-4.1-mini"
+                        }
+                        options={chatgptModels.map((m) => ({ value: m, label: m }))}
+                        onChange={(val) => {
+                          set("ai.engine", "chatgpt");
+                          set("ai.byo_model", val);
+                          setAi((prev) =>
+                            prev ? { ...prev, engine: "chatgpt", chatgpt_model: val } : prev,
+                          );
+                        }}
+                      />
+                    )}
                     {ai.chatgpt_email ? (
                       <button
                         type="button"
                         className="link-button"
                         disabled={chatgptBusy}
                         onClick={() => {
+                          setChatgptError(null);
                           setChatgptBusy(true);
                           ipc
                             .aiChatgptDisconnect()
                             .then(reload)
-                            .catch(() => {})
+                            .catch((e) => setChatgptError(String(e)))
                             .finally(() => setChatgptBusy(false));
                         }}
                         data-testid="ai-chatgpt-disconnect"
@@ -1212,10 +1807,15 @@ export function SettingsView() {
                         className="primary-button"
                         disabled={chatgptBusy}
                         onClick={() => {
+                          setChatgptError(null);
                           setChatgptBusy(true);
                           ipc
                             .aiChatgptConnect()
-                            .then(() => reload())
+                            .then(() => {
+                              set("ai.engine", "chatgpt");
+                              enableAiMaster();
+                              reload();
+                            })
                             .catch((e) => setChatgptError(String(e)))
                             .finally(() => setChatgptBusy(false));
                         }}
@@ -1224,12 +1824,31 @@ export function SettingsView() {
                         {chatgptBusy ? S.aiChatgptBusy : S.aiChatgptConnect}
                       </button>
                     )}
+                    {chatgptBusy && (
+                      <button
+                        type="button"
+                        className="link-button"
+                        onClick={() => void ipc.aiChatgptCancel().catch(() => {})}
+                        data-testid="ai-chatgpt-cancel"
+                      >
+                        {S.aiCancel}
+                      </button>
+                    )}
                     <UiSwitch
                       checked={ai.engine === "chatgpt"}
                       label="Use ChatGPT OAuth"
                       onChange={(checked) => {
                         set("ai.engine", checked ? "chatgpt" : "local");
-                        reload();
+                        if (checked) enableAiMaster();
+                        setAi((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                engine: checked ? "chatgpt" : "local",
+                                enabled: checked ? true : prev.enabled,
+                              }
+                            : prev,
+                        );
                       }}
                     />
                   </div>
@@ -1260,7 +1879,7 @@ export function SettingsView() {
               >
                 <div className="jan-diag-error-head">
                   <span className="jan-diag-error-title">
-                    <AlertTriangle size={15} />
+                    <IconWarning size={15} />
                     <span>
                       AI Endpoint Error ({aiDiagnosticError.provider})
                     </span>
@@ -1270,7 +1889,7 @@ export function SettingsView() {
                     size="xs"
                     onClick={() => setAiDiagnosticError(null)}
                   >
-                    <X size={13} />
+                    <IconDismiss size={13} />
                   </IconButton>
                 </div>
                 <p className="jan-diag-error-msg">{aiDiagnosticError.message}</p>
@@ -1285,7 +1904,7 @@ export function SettingsView() {
                   <UiButton
                     variant="secondary"
                     size="xs"
-                    icon={diagCopied ? <Check size={13} /> : <Copy size={13} />}
+                    icon={diagCopied ? <IconCheck size={13} /> : <IconCopy size={13} />}
                     onClick={() => {
                       const payload = `Provider: ${aiDiagnosticError.provider}\nEndpoint: ${
                         aiDiagnosticError.endpoint ?? ""
@@ -1303,8 +1922,8 @@ export function SettingsView() {
                   <UiButton
                     variant="primary"
                     size="xs"
-                    icon={<Bug size={13} />}
-                    trailingIcon={<ExternalLink size={12} />}
+                    icon={<IconBug size={13} />}
+                    trailingIcon={<IconExternal size={12} />}
                     data-testid="ai-report-issue-btn"
                     onClick={openGitHubIssueWithLogs}
                   >
@@ -1316,13 +1935,33 @@ export function SettingsView() {
           </>
         )}
       </section>
+              )}
 
-      {/* Provider Detail Popup Modal (matching Jan's image 2: API Key, Base URL, Models list) */}
+      {/* Provider Detail Popup Modal & Custom Provider Dialog live outside settings-view Dialog to avoid nested FocusTrap/inert conflicts */}
+              {activeTab === "mcp" && <McpSettings {...sectionProps} />}
+              {activeTab === "data" && <DataSettings {...sectionProps} />}
+              {activeTab === "about" && <AboutSettings {...sectionProps} />}
+            </div>
+          </div>
+        </div>
+      </DialogSurface>
+    </Dialog>
+
       <Dialog
         open={Boolean(activeProvider)}
-        onOpenChange={(_, d) => !d.open && setActiveProviderId(null)}
+        onOpenChange={(_, d) => {
+          if (!d.open) {
+            if (activeProvider) commitBaseUrlDraft(activeProvider);
+            setEditingModelId(null);
+            setActiveProviderId(null);
+          }
+        }}
       >
-        <DialogSurface className="jan-provider-modal-surface" data-testid="provider-detail-modal">
+        <DialogSurface
+          className="jan-provider-modal-surface"
+          backdrop={{ className: "dialog-blur-backdrop" }}
+          data-testid="provider-detail-modal"
+        >
           {activeProvider && (
             <DialogBody>
               <DialogTitle>
@@ -1348,20 +1987,25 @@ export function SettingsView() {
                     <UiSwitch
                       checked={activeProvider.enabled}
                       label={`Enable ${activeProvider.name}`}
-                      onChange={(checked) =>
+                      onChange={(checked) => {
                         updateProvider(activeProvider.id, (prev) => ({
                           ...prev,
                           enabled: checked,
-                        }))
-                      }
+                        }));
+                        if (checked) enableAiMaster();
+                      }}
                     />
                     <IconButton
                       label="Close provider settings"
                       size="xs"
                       data-testid="provider-modal-close"
-                      onClick={() => setActiveProviderId(null)}
+                      onClick={() => {
+                        commitBaseUrlDraft(activeProvider);
+                        setEditingModelId(null);
+                        setActiveProviderId(null);
+                      }}
                     >
-                      <X size={15} />
+                      <IconDismiss size={15} />
                     </IconButton>
                   </div>
                 </div>
@@ -1413,6 +2057,7 @@ export function SettingsView() {
                           onKeyDown={(e) => {
                             if (e.key === "Enter") {
                               e.preventDefault();
+                              e.stopPropagation();
                               void handleSaveProviderKey(activeProvider.id);
                             }
                           }}
@@ -1424,7 +2069,7 @@ export function SettingsView() {
                             aria-label={keyRevealed ? "Hide API Key" : "Reveal API Key"}
                             onClick={() => setKeyRevealed((v) => !v)}
                           >
-                            {keyRevealed ? <EyeOff size={14} /> : <Eye size={14} />}
+                            {keyRevealed ? <IconEyeOff size={14} /> : <IconEye size={14} />}
                           </button>
                           <button
                             type="button"
@@ -1439,7 +2084,7 @@ export function SettingsView() {
                               setTimeout(() => setKeyCopied(false), 1800);
                             }}
                           >
-                            {keyCopied ? <Check size={14} /> : <Copy size={14} />}
+                            {keyCopied ? <IconCheck size={14} /> : <IconCopy size={14} />}
                           </button>
                         </div>
                       </div>
@@ -1486,25 +2131,70 @@ export function SettingsView() {
                       <input
                         type="text"
                         className="jan-baseurl-input"
-                        value={activeProvider.baseUrl}
+                        value={baseUrlDraft}
                         placeholder="https://api.openai.com/v1"
                         data-testid="provider-baseurl-input"
-                        onChange={(e) =>
-                          updateProvider(activeProvider.id, (prev) => ({
-                            ...prev,
-                            baseUrl: e.target.value,
-                          }))
-                        }
+                        onChange={(e) => setBaseUrlDraft(e.target.value)}
+                        onBlur={() => commitBaseUrlDraft(activeProvider)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            const committed = commitBaseUrlDraft(activeProvider);
+                            void handleRefreshModelsFromEndpoint(committed);
+                          }
+                        }}
                       />
                       <UiButton
                         variant="secondary"
                         size="sm"
                         loading={refreshingModels}
                         data-testid="provider-test-btn"
-                        onClick={() => void handleRefreshModelsFromEndpoint(activeProvider)}
+                        onClick={() => {
+                          const committed = commitBaseUrlDraft(activeProvider);
+                          void handleRefreshModelsFromEndpoint(committed);
+                        }}
                       >
-                        Test & Sync
+                        Test &amp; Sync
                       </UiButton>
+                    </div>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                        marginTop: 8,
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        <span className="settings-row-label" style={{ fontSize: 12 }}>
+                          {S.aiAllowHttpLabel}
+                        </span>
+                        {(isUnencryptedRemoteHttp(baseUrlDraft) ||
+                          (Boolean(activeProvider.allowInsecureHttp) &&
+                            isHttpUrl(baseUrlDraft))) && (
+                          <BadgePill variant="warning" size="xs" data-testid="modal-not-encrypted">
+                            {S.aiNotEncryptedBadge}
+                          </BadgePill>
+                        )}
+                      </div>
+                      <Switch
+                        checked={Boolean(activeProvider.allowInsecureHttp)}
+                        aria-label={S.aiAllowHttpLabel}
+                        data-testid="provider-allow-http"
+                        onChange={(_, d) => {
+                          commitBaseUrlDraft(activeProvider);
+                          if (d.checked) {
+                            setHttpConfirmTarget({ providerId: activeProvider.id });
+                          } else {
+                            updateProvider(activeProvider.id, (prev) => ({
+                              ...prev,
+                              allowInsecureHttp: false,
+                            }));
+                          }
+                        }}
+                      />
                     </div>
                     {providerStatusNote && (
                       <div className="jan-status-ok" role="status">
@@ -1525,9 +2215,12 @@ export function SettingsView() {
                         variant="secondary"
                         data-testid="provider-refresh-models"
                         disabled={refreshingModels}
-                        onClick={() => void handleRefreshModelsFromEndpoint(activeProvider)}
+                        onClick={() => {
+                          const committed = commitBaseUrlDraft(activeProvider);
+                          void handleRefreshModelsFromEndpoint(committed);
+                        }}
                       >
-                        <RefreshCw
+                        <IconSync
                           size={14}
                           className={refreshingModels ? "spin-icon" : ""}
                         />
@@ -1537,9 +2230,12 @@ export function SettingsView() {
                         size="xs"
                         variant="secondary"
                         data-testid="provider-add-model-toggle"
-                        onClick={() => setShowAddModelBar((v) => !v)}
+                        onClick={() => {
+                          setEditingModelId(null);
+                          setShowAddModelBar((v) => !v);
+                        }}
                       >
-                        <Plus size={14} />
+                        <IconAdd size={14} />
                       </IconButton>
                     </div>
                   </div>
@@ -1548,6 +2244,7 @@ export function SettingsView() {
                     <div className="jan-add-model-bar">
                       <input
                         type="text"
+                        autoFocus
                         className="jan-baseurl-input"
                         placeholder="Enter model ID (e.g. gpt-4.1, claude-sonnet-4-5, deepseek-chat)"
                         value={newModelIdInput}
@@ -1556,6 +2253,7 @@ export function SettingsView() {
                         onKeyDown={(e) => {
                           if (e.key === "Enter" && newModelIdInput.trim()) {
                             e.preventDefault();
+                            e.stopPropagation();
                             const id = newModelIdInput.trim();
                             if (!activeProvider.models.some((m) => m.id === id)) {
                               updateProvider(activeProvider.id, (prev) => ({
@@ -1566,6 +2264,11 @@ export function SettingsView() {
                                 ],
                               }));
                             }
+                            setNewModelIdInput("");
+                            setShowAddModelBar(false);
+                          } else if (e.key === "Escape") {
+                            e.preventDefault();
+                            e.stopPropagation();
                             setNewModelIdInput("");
                             setShowAddModelBar(false);
                           }
@@ -1594,6 +2297,17 @@ export function SettingsView() {
                       >
                         Add Model
                       </UiButton>
+                      <IconButton
+                        label="Cancel add model"
+                        size="xs"
+                        variant="ghost"
+                        onClick={() => {
+                          setNewModelIdInput("");
+                          setShowAddModelBar(false);
+                        }}
+                      >
+                        <IconDismiss size={13} />
+                      </IconButton>
                     </div>
                   )}
 
@@ -1606,6 +2320,39 @@ export function SettingsView() {
                         str("ai.writing_engine") === activeProvider.id &&
                         str("ai.writing_model") === m.id;
                       const isEditing = editingModelId === m.id;
+                      const commitModelRename = () => {
+                        const nextId = editingModelDraft.trim();
+                        if (!nextId) return;
+                        updateProvider(
+                          activeProvider.id,
+                          (prev) => ({
+                            ...prev,
+                            defaultModel:
+                              prev.defaultModel === m.id
+                                ? nextId
+                                : prev.defaultModel,
+                            models: prev.models.map((item) =>
+                              item.id === m.id
+                                ? {
+                                    ...item,
+                                    id: nextId,
+                                    capabilities: normalizeModelCapabilities(
+                                      nextId,
+                                      item.capabilities,
+                                    ),
+                                  }
+                                : item,
+                            ),
+                          }),
+                          {
+                            providerId: activeProvider.id,
+                            oldModelId: m.id,
+                            newModelId: nextId,
+                          },
+                        );
+                        setEditingModelId(null);
+                        setEditingModelDraft("");
+                      };
 
                       return (
                         <div
@@ -1617,38 +2364,22 @@ export function SettingsView() {
                             {isEditing ? (
                               <input
                                 type="text"
+                                autoFocus
+                                aria-label="Edit model ID"
                                 className="jan-baseurl-input"
+                                data-testid={`provider-model-edit-input-${m.id}`}
                                 value={editingModelDraft}
                                 onChange={(e) => setEditingModelDraft(e.target.value)}
                                 onKeyDown={(e) => {
                                   if (e.key === "Enter" && editingModelDraft.trim()) {
-                                    const nextId = editingModelDraft.trim();
-                                    updateProvider(
-                                      activeProvider.id,
-                                      (prev) => ({
-                                        ...prev,
-                                        defaultModel:
-                                          prev.defaultModel === m.id
-                                            ? nextId
-                                            : prev.defaultModel,
-                                        models: prev.models.map((item) =>
-                                          item.id === m.id
-                                            ? {
-                                                id: nextId,
-                                                capabilities: inferModelCapabilities(nextId),
-                                              }
-                                            : item,
-                                        ),
-                                      }),
-                                      {
-                                        providerId: activeProvider.id,
-                                        oldModelId: m.id,
-                                        newModelId: nextId,
-                                      },
-                                    );
-                                    setEditingModelId(null);
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    commitModelRename();
                                   } else if (e.key === "Escape") {
+                                    e.preventDefault();
+                                    e.stopPropagation();
                                     setEditingModelId(null);
+                                    setEditingModelDraft("");
                                   }
                                 }}
                               />
@@ -1661,7 +2392,7 @@ export function SettingsView() {
                                       className="jan-cap-icon"
                                       title="Tool calling & structured output"
                                     >
-                                      <Wrench size={13} />
+                                      <IconWrench size={13} />
                                     </span>
                                   )}
                                   {m.capabilities.includes("vision") && (
@@ -1669,10 +2400,26 @@ export function SettingsView() {
                                       className="jan-cap-icon"
                                       title="Vision & multimodal input"
                                     >
-                                      <Eye size={13} />
+                                      <IconEye size={13} />
                                     </span>
                                   )}
                                 </span>
+                                {m.contextLength ? (
+                                  <BadgePill
+                                    variant="neutral"
+                                    size="xs"
+                                    data-testid={`model-ctx-${m.id}`}
+                                  >
+                                    {m.contextLength >= 1000
+                                      ? `${Math.round(m.contextLength / 1000)}k ctx`
+                                      : `${m.contextLength} ctx`}
+                                  </BadgePill>
+                                ) : null}
+                                {m.capabilities.includes("reasoning") && (
+                                  <BadgePill variant="ai" size="xs">
+                                    Reasoning
+                                  </BadgePill>
+                                )}
                                 {isDefault && (
                                   <BadgePill variant="brand" size="xs">
                                     Default
@@ -1688,78 +2435,116 @@ export function SettingsView() {
                           </div>
 
                           <div className="jan-model-actions">
-                            <button
-                              type="button"
-                              className={`jan-mini-pill-btn${isDefault ? " is-active" : ""}`}
-                              title="Set as Default AI Model"
-                              onClick={() => {
-                                updateProvider(activeProvider.id, (prev) => ({
-                                  ...prev,
-                                  enabled: true,
-                                  defaultModel: m.id,
-                                }));
-                                set("ai.engine", activeProvider.id);
-                                set("ai.byo_model", m.id);
-                                setAi((prev) =>
-                                  prev ? { ...prev, engine: activeProvider.id } : prev,
-                                );
-                              }}
-                            >
-                              Default
-                            </button>
-                            <button
-                              type="button"
-                              className={`jan-mini-pill-btn${isWriting ? " is-active" : ""}`}
-                              title="Use specifically for Writing / Draft Reply"
-                              onClick={() => {
-                                set("ai.writing_engine", activeProvider.id);
-                                set("ai.writing_model", m.id);
-                              }}
-                            >
-                              Writing
-                            </button>
-                            <IconButton
-                              label={`Edit ${m.id}`}
-                              size="xs"
-                              variant="ghost"
-                              data-testid={`provider-model-edit-${m.id}`}
-                              onClick={() => {
-                                setEditingModelId(m.id);
-                                setEditingModelDraft(m.id);
-                              }}
-                            >
-                              <Pencil size={13} />
-                            </IconButton>
-                            <IconButton
-                              label={`Delete ${m.id}`}
-                              size="xs"
-                              variant="ghost"
-                              data-testid={`provider-model-delete-${m.id}`}
-                              onClick={() =>
-                                updateProvider(
-                                  activeProvider.id,
-                                  (prev) => {
-                                    const remaining = prev.models.filter(
-                                      (item) => item.id !== m.id,
-                                    );
-                                    return {
+                            {isEditing ? (
+                              <>
+                                <IconButton
+                                  label={`Save ${m.id}`}
+                                  size="xs"
+                                  variant="primary"
+                                  data-testid={`provider-model-save-${m.id}`}
+                                  disabled={!editingModelDraft.trim()}
+                                  onClick={commitModelRename}
+                                >
+                                  <IconCheck size={13} />
+                                </IconButton>
+                                <IconButton
+                                  label={`Cancel editing ${m.id}`}
+                                  size="xs"
+                                  variant="ghost"
+                                  data-testid={`provider-model-cancel-${m.id}`}
+                                  onClick={() => {
+                                    setEditingModelId(null);
+                                    setEditingModelDraft("");
+                                  }}
+                                >
+                                  <IconDismiss size={13} />
+                                </IconButton>
+                              </>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  className={`jan-mini-pill-btn${isDefault ? " is-active" : ""}`}
+                                  title="Set as Default AI Model"
+                                  onClick={() => {
+                                    set("ai.engine", activeProvider.id);
+                                    set("ai.byo_model", m.id);
+                                    enableAiMaster();
+                                    updateProvider(activeProvider.id, (prev) => ({
                                       ...prev,
-                                      defaultModel:
-                                        prev.defaultModel === m.id
-                                          ? remaining[0]?.id
-                                          : prev.defaultModel,
-                                      models: remaining,
-                                    };
-                                  },
-                                  {
-                                    providerId: activeProvider.id,
-                                    oldModelId: m.id,
-                                  },
-                                )
-                              }
-                            >
-                              <Trash2 size={13} />
-                            </IconButton>
+                                      enabled: true,
+                                      defaultModel: m.id,
+                                    }));
+                                    setAi((prev) =>
+                                      prev
+                                        ? { ...prev, engine: activeProvider.id, enabled: true }
+                                        : prev,
+                                    );
+                                  }}
+                                >
+                                  Default
+                                </button>
+                                <button
+                                  type="button"
+                                  className={`jan-mini-pill-btn${isWriting ? " is-active" : ""}`}
+                                  title="Use specifically for Writing / Draft Reply"
+                                  onClick={() => {
+                                    set("ai.writing_engine", activeProvider.id);
+                                    set("ai.writing_model", m.id);
+                                    enableAiMaster();
+                                    updateProvider(activeProvider.id, (prev) => ({
+                                      ...prev,
+                                      enabled: true,
+                                    }));
+                                  }}
+                                >
+                                  Writing
+                                </button>
+                                <IconButton
+                                  label={`Edit ${m.id}`}
+                                  size="xs"
+                                  variant="ghost"
+                                  data-testid={`provider-model-edit-${m.id}`}
+                                  onClick={() => {
+                                    setShowAddModelBar(false);
+                                    setEditingModelId(m.id);
+                                    setEditingModelDraft(m.id);
+                                  }}
+                                >
+                                  <IconEdit size={13} />
+                                </IconButton>
+                                <IconButton
+                                  label={`Delete ${m.id}`}
+                                  size="xs"
+                                  variant="ghost"
+                                  data-testid={`provider-model-delete-${m.id}`}
+                                  onClick={() =>
+                                    updateProvider(
+                                      activeProvider.id,
+                                      (prev) => {
+                                        const remaining = prev.models.filter(
+                                          (item) => item.id !== m.id,
+                                        );
+                                        return {
+                                          ...prev,
+                                          defaultModel:
+                                            prev.defaultModel === m.id
+                                              ? remaining[0]?.id
+                                              : prev.defaultModel,
+                                          models: remaining,
+                                        };
+                                      },
+                                      {
+                                        providerId: activeProvider.id,
+                                        oldModelId: m.id,
+                                      },
+                                    )
+                                  }
+                                >
+                                  <IconTrash size={13} />
+                                </IconButton>
+                              </>
+                            )}
                           </div>
                         </div>
                       );
@@ -1772,7 +2557,7 @@ export function SettingsView() {
                     <UiButton
                       variant="danger"
                       size="xs"
-                      icon={<Trash2 size={13} />}
+                      icon={<IconTrash size={13} />}
                       data-testid="delete-custom-provider-btn"
                       onClick={() => {
                         const next = providers.filter((p) => p.id !== activeProvider.id);
@@ -1796,7 +2581,11 @@ export function SettingsView() {
         open={addProviderOpen}
         onOpenChange={(_, d) => !d.open && setAddProviderOpen(false)}
       >
-        <DialogSurface className="jan-add-provider-surface" data-testid="add-provider-dialog">
+        <DialogSurface
+          className="jan-add-provider-surface"
+          backdrop={{ className: "dialog-blur-backdrop" }}
+          data-testid="add-provider-dialog"
+        >
           <DialogBody>
             <DialogTitle>
               <div className="jan-modal-header">
@@ -1806,7 +2595,7 @@ export function SettingsView() {
                   size="xs"
                   onClick={() => setAddProviderOpen(false)}
                 >
-                  <X size={15} />
+                  <IconDismiss size={15} />
                 </IconButton>
               </div>
             </DialogTitle>
@@ -1818,6 +2607,7 @@ export function SettingsView() {
                 <input
                   id="custom-provider-name"
                   type="text"
+                  autoFocus
                   className="jan-baseurl-input"
                   placeholder="e.g. Ollama, DeepSeek, Together AI, LM Studio, Azure"
                   value={customName}
@@ -1870,6 +2660,36 @@ export function SettingsView() {
                     if (customError) setCustomError(null);
                   }}
                 />
+              </div>
+
+              <div className="jan-detail-block">
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 10,
+                  }}
+                >
+                  <div>
+                    <div className="jan-detail-label">{S.aiAllowHttpLabel}</div>
+                    <div className="hint" style={{ fontSize: 11.5 }}>
+                      {S.aiAllowHttpDesc}
+                    </div>
+                  </div>
+                  <Switch
+                    checked={customAllowHttp}
+                    aria-label={S.aiAllowHttpLabel}
+                    data-testid="custom-allow-http"
+                    onChange={(_, d) => {
+                      if (d.checked) {
+                        setHttpConfirmTarget("custom");
+                      } else {
+                        setCustomAllowHttp(false);
+                      }
+                    }}
+                  />
+                </div>
               </div>
 
               <div className="jan-detail-block">
@@ -1933,241 +2753,43 @@ export function SettingsView() {
         </DialogSurface>
       </Dialog>
 
-      <section aria-label={S.settingsMcp}>
-        <h3>
-          <KeyRound size={16} />
-          <span>{S.settingsMcp}</span>
-        </h3>
-        <Switch
-          checked={bool("mcp.allow_send")}
-          label={S.mcpAllowSend}
-          data-testid="mcp-allow-send"
-          onChange={(_, d) => set("mcp.allow_send", d.checked)}
-        />
-        <div className="field-row">
-          {MCP_CLIENTS.map((c) => (
-            <button
-              type="button"
-              key={c}
-              className="link-button"
-              data-testid={`mcp-register-${c}`}
-              onClick={() =>
-                ipc
-                  .mcpRegister(c)
-                  .then(() => setRegisterNote(S.mcpRegistered))
-                  .catch((e) => setRegisterNote(String(e)))
-              }
+    <Dialog
+      open={httpConfirmTarget !== null}
+      onOpenChange={(_, d) => !d.open && setHttpConfirmTarget(null)}
+    >
+      <DialogSurface backdrop={{ className: "dialog-blur-backdrop" }}>
+        <DialogBody data-testid="http-confirm-dialog">
+          <DialogTitle>{S.aiHttpConfirmTitle}</DialogTitle>
+          <DialogContent>
+            <Text size={300}>{S.aiHttpConfirmBody}</Text>
+          </DialogContent>
+          <DialogActions>
+            <UiButton variant="ghost" size="sm" onClick={() => setHttpConfirmTarget(null)}>
+              {S.cancel}
+            </UiButton>
+            <UiButton
+              variant="primary"
+              size="sm"
+              data-testid="confirm-allow-http"
+              onClick={() => {
+                if (httpConfirmTarget === "custom") {
+                  setCustomAllowHttp(true);
+                } else if (httpConfirmTarget && typeof httpConfirmTarget === "object") {
+                  const targetId = httpConfirmTarget.providerId;
+                  updateProvider(targetId, (prev) => ({
+                    ...prev,
+                    allowInsecureHttp: true,
+                  }));
+                }
+                setHttpConfirmTarget(null);
+              }}
             >
-              {S.mcpRegister} {c.replace("_", " ")}
-            </button>
-          ))}
-        </div>
-        {registerNote && (
-          <Text size={200} data-testid="mcp-register-note">
-            {registerNote}
-          </Text>
-        )}
-        <h4>{S.mcpAudit}</h4>
-        <div className="audit" data-testid="mcp-audit">
-          {audit.map(([id, at, actor, action, detail]) => (
-            <div key={id} className="audit-row">
-              <span className="audit-time">{new Date(at).toLocaleString()}</span>
-              <span className="audit-actor">{actor}</span>
-              <span className="audit-action">{action}</span>
-              <span className="audit-detail">{detail}</span>
-            </div>
-          ))}
-        </div>
-      </section>
-
-      <section aria-label={S.settingsGeneral}>
-        <h3>
-          <Settings size={16} />
-          <span>{S.settingsGeneral}</span>
-        </h3>
-        <Switch
-          checked={bool("search.also_server")}
-          label={S.settingsSearch}
-          data-testid="search-also-server"
-          onChange={(_, d) => set("search.also_server", d.checked)}
-        />
-        <div className="field-row">
-          <label htmlFor="followup-days">{S.followUpDays}</label>
-          <UiSelect
-            id="followup-days"
-            testId="followup-days"
-            value={str("followup.days") || "3"}
-            options={[1, 2, 3, 5, 7].map((d) => ({
-              value: String(d),
-              label: `${d} ${d === 1 ? "day" : "days"}`,
-            }))}
-            onChange={(val) =>
-              ipc
-                .setFollowupDays(Number(val))
-                .then(reload)
-                .catch(() => {})
-            }
-          />
-        </div>
-      </section>
-
-      <section aria-label={S.settingsAppearance}>
-        <h3>
-          <Eye size={16} />
-          <span>{S.settingsAppearance}</span>
-        </h3>
-        <div className="field-row">
-          <label htmlFor="theme-choice">{S.themeChoice}</label>
-          <UiSelect
-            id="theme-choice"
-            testId="theme-choice"
-            value={choice}
-            options={[
-              { value: "system", label: S.themeSystem, badge: "Auto" },
-              { value: "light", label: S.themeLight },
-              { value: "dark", label: S.themeDark },
-            ]}
-            onChange={(val) => setChoice(val as ThemeChoice)}
-          />
-        </div>
-        <div className="field-row">
-          <label htmlFor="keymap-choice">{S.keymapChoice}</label>
-          <UiSelect
-            id="keymap-choice"
-            testId="keymap-choice"
-            value={keymap}
-            options={KEYMAP_SCHEMES.map((k) => ({
-              value: k.id,
-              label: k.label,
-            }))}
-            onChange={(val) => {
-              const scheme = val as KeymapScheme;
-              writeKeymapScheme(scheme);
-              setKeymap(scheme);
-            }}
-          />
-        </div>
-        <div className="field-row">
-          <label htmlFor="panel-hotkey">{S.panelHotkey}</label>
-          <input
-            id="panel-hotkey"
-            data-testid="panel-hotkey"
-            value={hotkey}
-            placeholder={str("panel.hotkey") || S.hotkeyDefault}
-            onChange={(e) => setHotkey(e.target.value)}
-          />
-          <button
-            type="button"
-            className="link-button"
-            onClick={saveHotkey}
-            data-testid="hotkey-save"
-          >
-            {S.hotkeySave}
-          </button>
-        </div>
-        {hotkeyNote && (
-          <Text size={200} data-testid="hotkey-note">
-            {hotkeyNote}
-          </Text>
-        )}
-        <Text size={200} className="hint">
-          {S.hotkeyImeNote}
-        </Text>
-      </section>
-
-      <section aria-label={S.diagnostics}>
-        <h3>
-          <History size={16} />
-          <span>{S.diagnostics}</span>
-        </h3>
-        <div className="field-row" data-testid="diagnostics-hosts">
-          <span>{S.diagnosticsHosts}:</span>
-          {hosts && hosts.length > 0 ? (
-            hosts.map((h) => (
-              <span key={h} className="audit-detail">
-                {h}
-              </span>
-            ))
-          ) : (
-            <Text size={200}>{S.noHosts}</Text>
-          )}
-        </div>
-        <div className="field-row" data-testid="storage-usage">
-          <span>{S.settingsStorage}:</span>
-          {storage && (
-            <>
-              <span>
-                {S.storageDb}: {Math.round(storage.db_bytes / 1e6)} MB
-              </span>
-              <span>
-                {S.storageModels}: {Math.round(storage.models_bytes / 1e6)} MB
-              </span>
-            </>
-          )}
-        </div>
-        <div className="field-row">
-          <button
-            type="button"
-            className="link-button"
-            data-testid="prune-cache"
-            onClick={() =>
-              ipc
-                .pruneCache()
-                .then((n) =>
-                  setPruneNote(n > 0 ? S.prunedBytes(n) : S.pruneNothing),
-                )
-                .catch(() => setPruneNote(S.pruneFailed))
-            }
-          >
-            {S.pruneCache}
-          </button>
-          {pruneNote && (
-            <Text size={200} data-testid="prune-result">
-              {pruneNote}
-            </Text>
-          )}
-        </div>
-        <h4>{S.logsTitle}</h4>
-        <div
-          className="audit"
-          role="log"
-          aria-label={S.logsTitle}
-          data-testid="diag-logs"
-        >
-          {logs.length === 0 ? (
-            <div className="audit-row">{S.logsEmpty}</div>
-          ) : (
-            logs.map((l, i) => (
-              <div key={i} className="audit-row">
-                <span className="audit-time">
-                  {new Date(l.ts).toLocaleTimeString()}
-                </span>
-                <span className="audit-actor">{l.level}</span>
-                <span className="audit-detail">{l.msg}</span>
-              </div>
-            ))
-          )}
-        </div>
-        <div className="field-row">
-          <button
-            type="button"
-            className="link-button"
-            data-testid="logs-clear"
-            onClick={() => {
-              ipc
-                .clearDiagnosticsLogs()
-                .then(() => {
-                  setLogsCleared(true);
-                  reloadLogs();
-                })
-                .catch(() => {});
-            }}
-          >
-            {S.clearLogs}
-          </button>
-          {logsCleared && <Text size={200}>{S.logsCleared}</Text>}
-        </div>
-      </section>
-    </div>
+              Allow HTTP
+            </UiButton>
+          </DialogActions>
+        </DialogBody>
+      </DialogSurface>
+    </Dialog>
+    </>
   );
 }

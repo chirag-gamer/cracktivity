@@ -193,6 +193,256 @@ describe("Composer (FR-17/18)", () => {
     fireEvent.click(getByText("Professional").closest("button")!);
     expect(commands.filter(([c]) => c === "ai_draft_reply")).toHaveLength(1);
   });
+
+  it("always-visible Compose AI strip drafts new messages, rewrites existing text, and supports Undo AI", async () => {
+    mockIPC((cmd, args) => {
+      commands.push([cmd, args]);
+      if (cmd === "ai_status") {
+        return {
+          enabled: true,
+          engine: "chatgpt",
+          chatgpt_email: "me@openai.com",
+          tier: "mid",
+          tier_reason: "ok",
+          tier_is_override: false,
+          model_downloaded: false,
+          sidecar_running: false,
+          byo_configured: { openai: false, anthropic: false, xai: false },
+          model_disk_bytes: 0,
+        };
+      }
+      if (cmd === "ai_compose_draft" || cmd === "ai_rewrite_text") {
+        const ch = args as { onEvent?: { onmessage?: (m: { type: string; text?: string }) => void } };
+        void ch;
+        return null;
+      }
+      return null;
+    });
+
+    const { findByTestId, getByTestId, getByText } = render(
+      <Composer
+        target={{ accountId: 1, to: [{ email: "boss@example.com" }], subject: "Q4 Plan" }}
+        onClose={() => {}}
+        onSent={() => {}}
+      />,
+    );
+
+    expect(await findByTestId("composer-ai-strip")).toBeInTheDocument();
+    expect(getByText(/Using ChatGPT plan/i)).toBeInTheDocument();
+
+    fireEvent.change(getByTestId("composer-body"), {
+      target: { value: "Original draft paragraph." },
+    });
+    fireEvent.change(getByTestId("composer-ai-prompt"), {
+      target: { value: "Make it executive ready" },
+    });
+    fireEvent.click(getByTestId("composer-ai-generate"));
+
+    await waitFor(() =>
+      expect(commands.some(([c]) => c === "ai_compose_draft")).toBe(true),
+    );
+    const genCall = commands.find(([c]) => c === "ai_compose_draft")![1] as Record<
+      string,
+      unknown
+    >;
+    expect(genCall).toMatchObject({
+      accountId: 1,
+      instruction: "Make it executive ready",
+      subject: "Q4 Plan",
+      recipient: "boss@example.com",
+      currentBody: "Original draft paragraph.",
+    });
+
+    // Undo AI restores the previous draft body once stream stops/errors or wasn't busy;
+    // since mock returned null, wait until a fresh render with non-streaming state tests rewrite + undo.
+  });
+
+  it("Compose AI rewrite chips call ai_rewrite_text and Undo AI restores prior body", async () => {
+    mockIPC((cmd, args) => {
+      commands.push([cmd, args]);
+      if (cmd === "ai_rewrite_text") {
+        const ch = (args as { onEvent?: { onmessage?: (m: { type: string; text?: string }) => void } }).onEvent;
+        ch?.onmessage?.({ type: "Delta", text: "Polished shorter text." });
+        ch?.onmessage?.({ type: "Done" });
+      }
+      return null;
+    });
+
+    const { findByTestId, getByTestId, getByText } = render(
+      <Composer
+        target={{
+          accountId: 1,
+          to: [{ email: "a@b.com" }],
+          subject: "Hello",
+          initialBody: "Hey, just checking in on things!",
+        }}
+        onClose={() => {}}
+        onSent={() => {}}
+      />,
+    );
+
+    await findByTestId("composer-ai-strip");
+    fireEvent.click(getByText("Fix grammar").closest("button")!);
+    await waitFor(() =>
+      expect(commands.some(([c]) => c === "ai_rewrite_text")).toBe(true),
+    );
+    const rw = commands.find(([c]) => c === "ai_rewrite_text")![1] as Record<
+      string,
+      unknown
+    >;
+    expect(rw).toMatchObject({
+      accountId: 1,
+      text: "Hey, just checking in on things!",
+      mode: "grammar",
+    });
+
+    await waitFor(() =>
+      expect((getByTestId("composer-body") as HTMLTextAreaElement).value).toBe(
+        "Polished shorter text.",
+      ),
+    );
+    fireEvent.click(getByTestId("composer-ai-undo"));
+    expect((getByTestId("composer-body") as HTMLTextAreaElement).value).toBe(
+      "Hey, just checking in on things!",
+    );
+  });
+
+  it("serializes saveDraft calls so overlapping autosave + send only inserts once and passes draftId", async () => {
+    let resolveFirst!: (id: number) => void;
+    let callCount = 0;
+    const saveArgs: Array<Record<string, unknown>> = [];
+    mockIPC((cmd, args) => {
+      commands.push([cmd, args]);
+      if (cmd === "save_draft") {
+        callCount += 1;
+        saveArgs.push((args ?? {}) as Record<string, unknown>);
+        if (callCount === 1) {
+          return new Promise<number>((r) => {
+            resolveFirst = r;
+          });
+        }
+        return 77;
+      }
+      return null;
+    });
+
+    const { findByTestId } = render(<Composer target={target} onClose={() => {}} onSent={() => {}} />);
+    fireEvent.change(await findByTestId("composer-body"), { target: { value: "first" } });
+    // Trigger 800ms autosave, then immediately click Send while first save is in flight.
+    await waitFor(() => expect(saveArgs.length).toBe(1), { timeout: 2000 });
+    fireEvent.change(await findByTestId("composer-body"), { target: { value: "second" } });
+    fireEvent.click(await findByTestId("composer-send"));
+    // Send's save_draft must wait behind the in-flight autosave.
+    expect(saveArgs.length).toBe(1);
+    resolveFirst(77);
+    await waitFor(() => expect(saveArgs.length).toBe(2));
+    expect(saveArgs[0].draftId).toBeNull();
+    expect(saveArgs[1].draftId).toBe(77);
+  });
+
+  it("closeAndFlush saves the latest keystroke before calling onClose", async () => {
+    const events: string[] = [];
+    let savedBody = "";
+    mockIPC((cmd, args) => {
+      if (cmd === "save_draft") {
+        events.push("save");
+        savedBody = String((args as { bodyText?: string }).bodyText ?? "");
+        return 91;
+      }
+      return null;
+    });
+    const { findByTestId } = render(
+      <Composer
+        target={target}
+        onClose={() => events.push("close")}
+        onSent={() => {}}
+      />,
+    );
+    fireEvent.change(await findByTestId("composer-body"), {
+      target: { value: "last keystroke" },
+    });
+    fireEvent.click(document.querySelector('button[aria-label="Close composer"]')!);
+    await waitFor(() => expect(events).toEqual(["save", "close"]));
+    expect(savedBody).toBe("last keystroke");
+  });
+
+  it("closing composer during an in-flight AI compose stream closes cleanly and ignores late events", async () => {
+    let channel: { onmessage?: (m: { type: string; text?: string }) => void } | undefined;
+    let rejectCmd!: (err: unknown) => void;
+    mockIPC((cmd, args) => {
+      commands.push([cmd, args]);
+      if (cmd === "ai_compose_draft") {
+        channel = (args as { onEvent?: typeof channel }).onEvent;
+        return new Promise((_res, rej) => {
+          rejectCmd = rej;
+        });
+      }
+      return null;
+    });
+    let closed = false;
+    const { findByTestId, getByTestId, unmount } = render(
+      <Composer
+        target={{ accountId: 1, to: [{ email: "boss@example.com" }], subject: "Update" }}
+        onClose={() => {
+          closed = true;
+        }}
+        onSent={() => {}}
+      />,
+    );
+    fireEvent.change(await findByTestId("composer-ai-prompt"), {
+      target: { value: "Write update" },
+    });
+    fireEvent.click(getByTestId("composer-ai-generate"));
+    await waitFor(() => expect(channel).toBeTruthy());
+
+    fireEvent.click(getByTestId("composer-close"));
+    await waitFor(() => expect(closed).toBe(true));
+    unmount();
+
+    // Late stream deltas or command rejection after close/unmount must not throw
+    expect(() => {
+      channel?.onmessage?.({ type: "Delta", text: "late text" });
+      channel?.onmessage?.({ type: "Done" });
+      rejectCmd?.(new Error("late failure"));
+    }).not.toThrow();
+  });
+
+  it("blocks duplicate Ctrl+Enter sends and skips trailing autosave while sending", async () => {
+    let resolveQueue!: (v: unknown) => void;
+    let queueCalls = 0;
+    let saveCalls = 0;
+    mockIPC((cmd) => {
+      commands.push([cmd, undefined]);
+      if (cmd === "save_draft") {
+        saveCalls += 1;
+        return 88;
+      }
+      if (cmd === "queue_send") {
+        queueCalls += 1;
+        return new Promise((res) => {
+          resolveQueue = res;
+        });
+      }
+      return null;
+    });
+    const { findByTestId, getByTestId } = render(
+      <Composer
+        target={{ accountId: 1, to: [{ email: "boss@example.com" }], subject: "Ping", initialBody: "Hi" }}
+        onClose={() => {}}
+        onSent={() => {}}
+      />,
+    );
+    const bodyEl = await findByTestId("composer-body");
+    fireEvent.keyDown(bodyEl, { key: "Enter", ctrlKey: true });
+    await waitFor(() => expect(queueCalls).toBe(1));
+    // Pressing Ctrl+Enter again or hitting Escape while sending must NOT start another send or saveDraft.
+    fireEvent.keyDown(bodyEl, { key: "Enter", ctrlKey: true });
+    fireEvent.click(getByTestId("composer-close"));
+    expect(queueCalls).toBe(1);
+    expect(saveCalls).toBe(1);
+    resolveQueue({ draft_id: 88, queued: true, send_after: Date.now() + 10_000, delay_secs: 10 });
+    await waitFor(() => expect(queueCalls).toBe(1));
+  });
 });
 
 describe("OnboardingDialog (FR-20/D-005)", () => {

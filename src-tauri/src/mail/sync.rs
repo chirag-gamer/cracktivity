@@ -15,7 +15,7 @@ use crate::store::Store;
 
 pub const DEFAULT_BACKFILL_DAYS: i64 = 90;
 pub const DEFAULT_BATCH_SIZE: usize = 500;
-pub const BODY_PREFETCH_LIMIT: usize = 10;
+pub const BODY_PREFETCH_LIMIT: usize = 50;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SyncError {
@@ -34,6 +34,7 @@ pub struct SyncOutcome {
     pub flags_updated: usize,
     pub expunged: usize,
     pub rebaselined: bool,
+    pub new_unread_inbox_ids: Vec<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -68,7 +69,11 @@ fn meta_to_new_message(m: &FetchedMeta) -> NewMessage {
         flags: m.flags.clone(),
         list_unsubscribe: h.get("list-unsubscribe").cloned(),
         list_unsub_post: h.get("list-unsubscribe-post").cloned(),
+        headers_json: h
+            .get("content-type")
+            .map(|ct| serde_json::json!({ "content-type": ct }).to_string()),
         thrid: m.thrid.clone(),
+        x_gm_msgid: m.x_gm_msgid.clone(),
         // Verdict filled in by store_batch (classification needs DB context).
         importance: None,
         importance_reasons: Vec::new(),
@@ -84,16 +89,32 @@ pub fn sync_folder(
     mailbox: &str,
     opts: &SyncOptions,
 ) -> Result<SyncOutcome, SyncError> {
-    let mut outcome = SyncOutcome::default();
-    let conn = store.conn();
-
-    // Watermarks are read *before* upsert_folder writes the fresh SELECT data.
-    let prior = dao::folder_state_by_name(conn, account_id, mailbox)?;
     let role = t
         .list_folders()?
         .into_iter()
         .find(|f| f.name == mailbox)
         .and_then(|f| f.role);
+    sync_folder_with_role(t, store, account_id, mailbox, role, opts)
+}
+
+/// Same as [`sync_folder`], reusing an already-fetched [`SpecialRole`] so
+/// multi-folder sync cycles issue only one `LIST` command per account.
+pub fn sync_folder_with_role(
+    t: &mut dyn MailTransport,
+    store: &Store,
+    account_id: i64,
+    mailbox: &str,
+    role: Option<crate::mail::transport::SpecialRole>,
+    opts: &SyncOptions,
+) -> Result<SyncOutcome, SyncError> {
+    let mut outcome = SyncOutcome::default();
+    let conn = store.conn();
+
+    // Watermarks are read *before* upsert_folder writes the fresh SELECT data.
+    let prior = dao::folder_state_by_name(conn, account_id, mailbox)?;
+    // Query STATUS (MESSAGES UNSEEN) *before* SELECT per RFC 3501 §6.3.10 so we
+    // never execute STATUS on the currently selected mailbox.
+    let server_counts = t.status_unseen(mailbox).ok();
 
     let sel = t.select(mailbox)?;
     dao::upsert_folder(
@@ -110,7 +131,12 @@ pub fn sync_folder(
     let folder_id = dao::folder_state_by_name(conn, account_id, mailbox)?
         .expect("folder row exists after upsert")
         .id;
+    if let Some((srv_msgs, srv_unseen)) = server_counts {
+        let _ = dao::set_folder_server_counts(conn, folder_id, srv_unseen, srv_msgs);
+    }
 
+    let mut new_unread_uids: Vec<u32> = Vec::new();
+    let mut new_all_uids: Vec<u32> = Vec::new();
     match (&prior, sel.uidvalidity) {
         // Fresh folder: backfill covers everything up to UIDNEXT.
         (None, _) => {
@@ -133,6 +159,14 @@ pub fn sync_folder(
                     from: prior_state.uidnext,
                     to: sel.uidnext - 1,
                 })?;
+                if role == Some(crate::mail::transport::SpecialRole::Inbox) {
+                    new_all_uids = metas.iter().map(|m| m.uid).collect();
+                    new_unread_uids = metas
+                        .iter()
+                        .filter(|m| !m.flags.iter().any(|f| f == "\\Seen"))
+                        .map(|m| m.uid)
+                        .collect();
+                }
                 outcome.fetched_new += store_batch(conn, account_id, folder_id, &metas)?;
             }
             if prior_state.highest_uid != 1 {
@@ -148,6 +182,25 @@ pub fn sync_folder(
 
     dao::set_account_sync_state(conn, account_id, "synced", Some(dao::now_ms()))?;
     rethread(store, account_id)?;
+
+    if !new_all_uids.is_empty() {
+        let mut arrived_ids = Vec::with_capacity(new_all_uids.len());
+        for uid in &new_all_uids {
+            if let Ok(Some(id)) = dao::message_id_by_uid(conn, folder_id, *uid) {
+                arrived_ids.push(id);
+            }
+        }
+        let _ = dao::clear_snooze_on_reply_for_messages(conn, account_id, &arrived_ids);
+        let _ = crate::mail::rules::evaluate_new_messages(Some(t), store, account_id, &arrived_ids);
+    }
+
+    if !new_unread_uids.is_empty() {
+        for uid in new_unread_uids {
+            if let Ok(Some(id)) = dao::message_id_by_uid(conn, folder_id, uid) {
+                outcome.new_unread_inbox_ids.push(id);
+            }
+        }
+    }
 
     Ok(outcome)
 }
@@ -225,8 +278,27 @@ fn backfill(
             to: batch_end,
         })?;
         if metas.is_empty() {
-            dao::set_folder_highest_uid(conn, folder_id, 1)?;
-            break;
+            if batch_start <= 1 {
+                dao::set_folder_highest_uid(conn, folder_id, 1)?;
+                break;
+            }
+            // Expunged ranges create empty UID windows above older mail; jump
+            // directly to the highest UID below `batch_start` if any exists.
+            let next_below = t
+                .uid_search_all()?
+                .into_iter()
+                .filter(|&uid| uid < batch_start)
+                .max();
+            match next_below {
+                Some(uid) if uid >= 1 => {
+                    dao::set_folder_highest_uid(conn, folder_id, uid.saturating_add(1))?;
+                    continue;
+                }
+                _ => {
+                    dao::set_folder_highest_uid(conn, folder_id, 1)?;
+                    break;
+                }
+            }
         }
         total += store_batch(conn, account_id, folder_id, &metas)?;
         // Cursor advances to the batch start only after the batch write; a
@@ -298,44 +370,115 @@ pub fn rethread(store: &Store, account_id: i64) -> Result<(), SyncError> {
     Ok(())
 }
 
-/// Lazy body fetch for the newest unread messages missing bodies (spec §4.5).
+/// Background preview prefetch (spec §4.5, B-3): the newest messages of
+/// `mailbox` that have no cached body, read or unread, `limit` per cycle so
+/// every list row gets its own preview without a bandwidth spike. The
+/// function SELECTs `mailbox` itself — it never trusts the caller's
+/// selection (the pre-D-053 bug that poisoned 416 bodies, RC-6).
 pub fn fetch_missing_bodies(
     t: &mut dyn MailTransport,
     store: &Store,
+    mailbox: &str,
     folder_id: i64,
     limit: usize,
 ) -> Result<usize, SyncError> {
     let conn = store.conn();
-    let mut stmt = conn.prepare(
-        "SELECT id, uid, subject FROM messages
-         WHERE folder_id = ?1 AND unread = 1 AND body_text IS NULL AND body_html IS NULL
-         ORDER BY date_recv DESC LIMIT ?2",
-    )?;
-    let targets: Vec<(i64, u32, Option<String>)> = stmt
-        .query_map([folder_id, limit as i64], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })?
-        .collect::<Result<_, _>>()?;
-
+    let targets: Vec<(i64, u32, Option<String>, Option<String>)> = {
+        let mut stmt = conn.prepare(
+            "SELECT id, uid, subject, message_id FROM messages
+             WHERE folder_id = ?1 AND body_text IS NULL AND body_html IS NULL
+             ORDER BY date_recv DESC LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map([folder_id, limit as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        rows
+    };
+    if targets.is_empty() {
+        return Ok(0);
+    }
+    t.select(mailbox)?;
     let mut fetched = 0usize;
-    for (message_id, uid, subject) in targets {
-        if let Some(body) = t.fetch_body(uid)? {
-            let snippet = snippet_from(
-                body.text.as_deref(),
-                body.html.as_deref(),
-                subject.as_deref().unwrap_or(""),
-            );
-            dao::set_body(
-                conn,
-                message_id,
-                body.text.as_deref(),
-                body.html.as_deref(),
-                &snippet,
-            )?;
+    for (row_id, uid, subject, message_id) in targets {
+        if fetch_and_store_body(
+            t,
+            conn,
+            row_id,
+            uid,
+            subject.as_deref(),
+            message_id.as_deref(),
+        )? {
             fetched += 1;
         }
     }
     Ok(fetched)
+}
+
+/// Strips angle brackets/whitespace and lower-cases a Message-ID for
+/// comparison (stored ids keep `<…>`, mail-parser returns the bare id).
+fn norm_message_id(id: &str) -> String {
+    id.trim()
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// Fetches one body by UID from the *currently selected* mailbox and stores
+/// it, refusing a body whose Message-ID differs from the row's (RC-7 guard).
+/// Returns whether a body was stored.
+pub fn fetch_and_store_body(
+    t: &mut dyn MailTransport,
+    conn: &rusqlite::Connection,
+    row_id: i64,
+    uid: u32,
+    subject: Option<&str>,
+    expected_message_id: Option<&str>,
+) -> Result<bool, SyncError> {
+    let Some(body) = t.fetch_body(uid)? else {
+        return Ok(false);
+    };
+    store_fetched_body(conn, row_id, uid, subject, expected_message_id, &body)
+}
+
+/// Store half of [`fetch_and_store_body`], usable after a network fetch done
+/// without holding the store (fetch-on-open path).
+pub fn store_fetched_body(
+    conn: &rusqlite::Connection,
+    row_id: i64,
+    uid: u32,
+    subject: Option<&str>,
+    expected_message_id: Option<&str>,
+    body: &crate::mail::transport::BodyData,
+) -> Result<bool, SyncError> {
+    if let (Some(want), Some(got)) = (expected_message_id, body.message_id.as_deref()) {
+        if !want.trim().is_empty() && norm_message_id(want) != norm_message_id(got) {
+            crate::platform::applog::record(
+                "warn",
+                format!("body fetch for uid {uid} returned a different message; not stored"),
+            );
+            return Ok(false);
+        }
+    }
+    let snippet = snippet_from(
+        body.text.as_deref(),
+        body.html.as_deref(),
+        subject.unwrap_or(""),
+    );
+    // Record an explicit empty string when a valid message has neither text nor
+    // HTML body (e.g., attachment-only or empty message) so `has_body` flips to
+    // true and fetch-on-open does not retry indefinitely.
+    let stored_text = if body.text.is_none() && body.html.is_none() {
+        Some("")
+    } else {
+        body.text.as_deref()
+    };
+    dao::set_body(conn, row_id, stored_text, body.html.as_deref(), &snippet)?;
+    dao::set_inline_parts(conn, row_id, &body.inline_parts)?;
+    crate::calendar::ingest_from_body(conn, row_id, &body.calendars)?;
+    Ok(true)
 }
 
 /// Snippet = first plain-text characters of the body (HTML crudely stripped
@@ -381,10 +524,13 @@ pub fn apply_idle_event(
 ) -> Result<SyncOutcome, SyncError> {
     let conn = store.conn();
     let mut outcome = SyncOutcome::default();
+    let mut arrived_uids: Vec<u32> = Vec::new();
     match event {
         IdleEvent::Quiet => {}
         IdleEvent::Exists(_) => {
-            outcome.fetched_new += fetch_new_above_watermark(t, conn, account_id, folder_id)?;
+            let (n, uids) = fetch_new_above_watermark(t, conn, account_id, folder_id)?;
+            outcome.fetched_new += n;
+            arrived_uids = uids;
         }
         IdleEvent::FlagsChanged(uids) => {
             let (from, to) = uids
@@ -402,6 +548,25 @@ pub fn apply_idle_event(
         }
     }
     rethread(store, account_id)?;
+    if !arrived_uids.is_empty() {
+        let folder_role: Option<String> = conn
+            .query_row("SELECT role FROM folders WHERE id = ?1", [folder_id], |r| {
+                r.get(0)
+            })
+            .ok()
+            .flatten();
+        if folder_role.as_deref() == Some("inbox") {
+            let mut arrived_ids = Vec::with_capacity(arrived_uids.len());
+            for uid in &arrived_uids {
+                if let Ok(Some(id)) = dao::message_id_by_uid(conn, folder_id, *uid) {
+                    arrived_ids.push(id);
+                }
+            }
+            let _ = dao::clear_snooze_on_reply_for_messages(conn, account_id, &arrived_ids);
+            let _ =
+                crate::mail::rules::evaluate_new_messages(Some(t), store, account_id, &arrived_ids);
+        }
+    }
     Ok(outcome)
 }
 
@@ -410,7 +575,7 @@ fn fetch_new_above_watermark(
     conn: &rusqlite::Connection,
     account_id: i64,
     folder_id: i64,
-) -> Result<usize, SyncError> {
+) -> Result<(usize, Vec<u32>), SyncError> {
     let mailbox: String =
         conn.query_row("SELECT name FROM folders WHERE id = ?1", [folder_id], |r| {
             r.get(0)
@@ -422,15 +587,16 @@ fn fetch_new_above_watermark(
     )?;
     let sel = t.select(&mailbox)?;
     if sel.uidnext <= stored_uidnext {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     }
     let metas = t.uid_fetch_headers(UidRange::Interval {
         from: stored_uidnext,
         to: sel.uidnext - 1,
     })?;
+    let uids: Vec<u32> = metas.iter().map(|m| m.uid).collect();
     let n = store_batch(conn, account_id, folder_id, &metas)?;
     dao::set_folder_uidnext(conn, folder_id, sel.uidnext)?;
-    Ok(n)
+    Ok((n, uids))
 }
 
 /// Reconnect backoff: 1 s doubling to a 60 s cap (spec §11).
@@ -450,8 +616,17 @@ pub fn server_search_fetch(
     field: SearchField,
     needle: &str,
 ) -> Result<Vec<FetchedMeta>, SyncError> {
+    server_search_fetch_in(t, "INBOX", field, needle)
+}
+
+pub fn server_search_fetch_in(
+    t: &mut dyn MailTransport,
+    mailbox: &str,
+    field: SearchField,
+    needle: &str,
+) -> Result<Vec<FetchedMeta>, SyncError> {
     let uids = t
-        .select("INBOX")
+        .select(mailbox)
         .and_then(|_| t.uid_search(field, needle))?;
     let uids: Vec<u32> = uids.into_iter().take(SERVER_SEARCH_LIMIT).collect();
     let mut metas = Vec::new();

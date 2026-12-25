@@ -13,25 +13,33 @@
 //! - `thrid` stays `None`: X-GM-THRID is a Gmail-only FETCH item io-imap
 //!   does not model; JWZ threading handles Gmail mail correctly without it.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+
 use io_imap::client::{ImapClient, ImapClientError, ImapClientStd, ImapClientStdConnectOptions};
 use io_imap::rfc3501::append::ImapMessageAppendOptions;
 use io_imap::rfc3501::fetch::ImapMessageFetchOptions;
+use io_imap::rfc3501::login::ImapLoginOptions;
 use io_imap::rfc3501::search::ImapMessageSearchOptions;
 use io_imap::rfc3501::select::ImapMailboxSelectOptions;
 use io_imap::rfc3501::store::ImapMessageStoreOptions;
 use io_imap::rfc6851::r#move::ImapMessageMoveOptions;
+use io_imap::sasl::auth_plain::ImapAuthPlainOptions;
+use io_imap::session::ImapSessionOpenOptions;
 use io_imap::types::{
     core::{AString, Atom, Vec1},
     fetch::{MacroOrMessageDataItemNames, MessageDataItem, MessageDataItemName, Section},
-    flag::{Flag, FlagFetch, StoreType},
+    flag::{Flag, FlagFetch, FlagNameAttribute, StoreType},
     mailbox::{ListMailbox, Mailbox},
+    response::Capability,
     search::SearchKey,
+    status::{StatusDataItem, StatusDataItemName},
 };
-use io_sasl::{mechanism::Sasl, rfc4616::plain::SaslPlainCreds, xoauth2::SaslXoauth2Creds};
-use secrecy::SecretString;
+use io_sasl::{mechanism::Sasl, xoauth2::SaslXoauth2Creds};
+use secrecy::{ExposeSecret, SecretString};
 use url::Url;
 
-use super::headers::parse_header_block;
+use super::headers::decode_header_block;
 use super::transport::{
     BodyData, FetchedMeta, FolderInfo, IdleEvent, MailTransport, SearchField, SelectData,
     SpecialRole, TransportError, TransportResult, UidRange,
@@ -52,33 +60,90 @@ pub enum ImapAuth {
 
 pub struct ImapTransport {
     client: ImapClientStd,
+    caps: Vec<String>,
+}
+
+fn uses_starttls(url: &Url) -> bool {
+    url.scheme().eq_ignore_ascii_case("imap")
+}
+
+/// Opens and authenticates an `io-imap` client returning raw capabilities.
+/// Shared between [`ImapTransport::connect`] and [`crate::mail::idle`] push watches.
+pub(crate) fn connect_client(
+    url: &Url,
+    auth: ImapAuth,
+) -> Result<(ImapClientStd, Vec<Capability<'static>>), TransportError> {
+    let session = ImapSessionOpenOptions {
+        starttls: uses_starttls(url),
+        ..Default::default()
+    };
+    match auth {
+        ImapAuth::Xoauth2 { user, token } => {
+            let sasl = Sasl::Xoauth2(SaslXoauth2Creds {
+                username: user,
+                token,
+            });
+            let opts = ImapClientStdConnectOptions {
+                sasl: Some(sasl),
+                session,
+                ..Default::default()
+            };
+            let (client, caps) = ImapClientStd::connect(url, opts)?;
+            Ok((client, caps))
+        }
+        ImapAuth::Plain { user, password } => {
+            let opts = ImapClientStdConnectOptions {
+                sasl: None,
+                session,
+                ..Default::default()
+            };
+            let (mut client, pre_caps) = ImapClientStd::connect(url, opts)?;
+            let has_auth_plain = pre_caps
+                .iter()
+                .any(|c| c.to_string().eq_ignore_ascii_case("AUTH=PLAIN"));
+            let login_disabled = pre_caps
+                .iter()
+                .any(|c| c.to_string().eq_ignore_ascii_case("LOGINDISABLED"));
+
+            let caps = if has_auth_plain || login_disabled {
+                client.auth_plain(
+                    None,
+                    &user,
+                    password.expose_secret(),
+                    ImapAuthPlainOptions {
+                        initial_request: false,
+                        ensure_capabilities: true,
+                        auto_id: None,
+                    },
+                )?
+            } else {
+                client.login(
+                    &user,
+                    password.expose_secret(),
+                    ImapLoginOptions {
+                        ensure_capabilities: true,
+                        auto_id: None,
+                    },
+                )?
+            };
+            Ok((client, caps))
+        }
+    }
 }
 
 impl ImapTransport {
-    /// Connects with implicit TLS (`imaps://host`), performs the handshake
-    /// and SASL authentication, and returns the transport plus the
-    /// capabilities the server advertised.
+    /// Connects with implicit TLS (`imaps://host`) or upgrades with STARTTLS
+    /// (`imap://host`), negotiates AUTHENTICATE PLAIN vs LOGIN for password auth
+    /// (or XOAUTH2 for OAuth), and returns the transport plus server capabilities.
     pub fn connect(url: &Url, auth: ImapAuth) -> Result<(Self, Vec<String>), TransportError> {
-        let sasl = match auth {
-            ImapAuth::Plain { user, password } => Sasl::Plain(SaslPlainCreds {
-                authzid: None,
-                authcid: user,
-                passwd: password,
-            }),
-            ImapAuth::Xoauth2 { user, token } => Sasl::Xoauth2(SaslXoauth2Creds {
-                username: user,
-                token,
-            }),
-        };
-        let opts = ImapClientStdConnectOptions {
-            sasl: Some(sasl),
-            ..Default::default()
-        };
-        let (client, caps) = ImapClientStd::connect(url, opts)?;
-        Ok((
-            Self { client },
-            caps.iter().map(|c| c.to_string()).collect(),
-        ))
+        let (client, raw_caps) = connect_client(url, auth)?;
+        let caps: Vec<String> = raw_caps.iter().map(|c| c.to_string()).collect();
+        let ret_caps = caps.clone();
+        Ok((Self { client, caps }, ret_caps))
+    }
+
+    fn has_cap(&self, cap: &str) -> bool {
+        self.caps.iter().any(|c| c.eq_ignore_ascii_case(cap))
     }
 }
 
@@ -133,7 +198,7 @@ fn sequence_set_of_uids(uids: &[u32]) -> TransportResult<String> {
         .join(","))
 }
 
-fn flags_of(items: Vec<FlagFetch<'static>>) -> Vec<String> {
+fn flags_of(items: Vec<FlagFetch<'_>>) -> Vec<String> {
     items
         .into_iter()
         .map(|f| match f {
@@ -147,7 +212,7 @@ fn flags_of(items: Vec<FlagFetch<'static>>) -> Vec<String> {
 /// (RFC 5322 core, threading chain, list unsubscribe). Requesting them
 /// explicitly keeps the FETCH small. X-GM-THRID is absent: Gmail provides
 /// it as a FETCH item, not a header, and io-imap does not model that item.
-const HEADER_FIELDS: [&str; 11] = [
+const HEADER_FIELDS: [&str; 12] = [
     "FROM",
     "TO",
     "CC",
@@ -157,6 +222,7 @@ const HEADER_FIELDS: [&str; 11] = [
     "IN-REPLY-TO",
     "REFERENCES",
     "REPLY-TO",
+    "CONTENT-TYPE",
     "LIST-UNSUBSCRIBE",
     "LIST-UNSUBSCRIBE-POST",
 ];
@@ -204,30 +270,25 @@ impl MailTransport for ImapTransport {
             .map(|(mb, _, _)| mailbox_str(&mb))
             .collect();
 
-        Ok(rows
+        let raw: Vec<RawListedFolder> = rows
             .into_iter()
-            .map(|(mailbox, _delimiter, attrs)| {
-                // SPECIAL-USE attributes arrive as extension atoms ("\Sent",
-                // "\Trash", …); Display renders them back with the backslash.
-                let role = attrs
-                    .iter()
-                    .find_map(|attr| match attr.to_string().as_str() {
-                        "\\Sent" => Some(SpecialRole::Sent),
-                        "\\Drafts" => Some(SpecialRole::Drafts),
-                        "\\Trash" => Some(SpecialRole::Trash),
-                        "\\Junk" => Some(SpecialRole::Junk),
-                        "\\All" => Some(SpecialRole::All),
-                        "\\Archive" => Some(SpecialRole::Archive),
-                        _ => None,
-                    });
+            .map(|(mailbox, delimiter, attrs)| {
                 let name = mailbox_str(&mailbox);
-                FolderInfo {
-                    subscribed: subscribed.iter().any(|s| s == &name),
+                let is_noselect = attrs
+                    .iter()
+                    .any(|a| matches!(a, FlagNameAttribute::Noselect));
+                let attr_strings = attrs.iter().map(|a| a.to_string()).collect();
+                let is_sub = subscribed.iter().any(|s| s == &name);
+                RawListedFolder {
                     name,
-                    role,
+                    delimiter: delimiter.map(|d| d.inner()),
+                    attrs: attr_strings,
+                    noselect: is_noselect,
+                    subscribed: is_sub,
                 }
             })
-            .collect())
+            .collect();
+        Ok(classify_listed_folders(raw))
     }
 
     fn select(&mut self, mailbox: &str) -> TransportResult<SelectData> {
@@ -245,6 +306,7 @@ impl MailTransport for ImapTransport {
     fn uid_fetch_headers(&mut self, range: UidRange) -> TransportResult<Vec<FetchedMeta>> {
         let set = sequence_set(range)?;
         let items = MacroOrMessageDataItemNames::MessageDataItemNames(vec![
+            MessageDataItemName::Uid,
             MessageDataItemName::Flags,
             MessageDataItemName::InternalDate,
             MessageDataItemName::Rfc822Size,
@@ -262,31 +324,61 @@ impl MailTransport for ImapTransport {
             fetch_options(),
         )?;
 
-        Ok(map
+        let mut metas: Vec<FetchedMeta> = map
             .into_iter()
-            .map(|(seq, items)| {
-                let mut meta = FetchedMeta {
-                    uid: seq.get(),
-                    ..Default::default()
-                };
-                for item in items {
-                    match item {
-                        MessageDataItem::Flags(flags) => meta.flags = flags_of(flags),
-                        MessageDataItem::InternalDate(date) => {
-                            meta.internaldate_ms = date.as_ref().timestamp_millis();
+            .map(|(seq, items)| extract_header_meta(seq.get(), items))
+            .collect();
+
+        if self.has_cap("X-GM-EXT-1") && !metas.is_empty() {
+            let uids: Vec<u32> = metas.iter().map(|m| m.uid).collect();
+            let mut gm_map = HashMap::new();
+            for chunk in uids.chunks(200) {
+                if let Ok(uid_set) = sequence_set_of_uids(chunk) {
+                    let cmd = format!("XGM1 UID FETCH {uid_set} (UID X-GM-THRID X-GM-MSGID)\r\n");
+                    match self.client.raw(cmd.as_bytes()) {
+                        Ok(resp) => {
+                            gm_map.extend(parse_gm_fetch_response(&resp));
                         }
-                        MessageDataItem::Rfc822Size(size) => meta.size = u64::from(size),
-                        MessageDataItem::BodyExt { data, .. } => {
-                            if let Some(bytes) = data.into_option() {
-                                meta.headers = parse_header_block(&String::from_utf8_lossy(&bytes));
-                            }
+                        Err(e) => {
+                            crate::platform::applog::record(
+                                "warn",
+                                format!("X-GM-EXT-1 metadata fetch skipped: {e}"),
+                            );
                         }
-                        _ => {}
                     }
                 }
-                meta
-            })
-            .collect())
+            }
+            for meta in &mut metas {
+                if let Some((gm_thrid, gm_msgid)) = gm_map.remove(&meta.uid) {
+                    if let Some(t) = gm_thrid {
+                        meta.thrid = Some(format!("gm:{t}"));
+                    }
+                    meta.x_gm_msgid = gm_msgid;
+                }
+            }
+        }
+
+        Ok(metas)
+    }
+
+    fn status_unseen(&mut self, mailbox: &str) -> TransportResult<(u32, u32)> {
+        let items = self.client.status(
+            mailbox_owned(mailbox)?,
+            Cow::Owned(vec![
+                StatusDataItemName::Messages,
+                StatusDataItemName::Unseen,
+            ]),
+        )?;
+        let mut messages = 0u32;
+        let mut unseen = 0u32;
+        for item in items {
+            match item {
+                StatusDataItem::Messages(n) => messages = n,
+                StatusDataItem::Unseen(n) => unseen = n,
+                _ => {}
+            }
+        }
+        Ok((messages, unseen))
     }
 
     fn uid_search_all(&mut self) -> TransportResult<Vec<u32>> {
@@ -301,8 +393,10 @@ impl MailTransport for ImapTransport {
 
     fn fetch_flags(&mut self, range: UidRange) -> TransportResult<Vec<(u32, Vec<String>)>> {
         let set = sequence_set(range)?;
-        let items =
-            MacroOrMessageDataItemNames::MessageDataItemNames(vec![MessageDataItemName::Flags]);
+        let items = MacroOrMessageDataItemNames::MessageDataItemNames(vec![
+            MessageDataItemName::Uid,
+            MessageDataItemName::Flags,
+        ]);
         let map = self.client.fetch(
             set.as_str()
                 .try_into()
@@ -312,16 +406,7 @@ impl MailTransport for ImapTransport {
         )?;
         Ok(map
             .into_iter()
-            .map(|(seq, items)| {
-                let flags = items
-                    .into_iter()
-                    .find_map(|item| match item {
-                        MessageDataItem::Flags(flags) => Some(flags_of(flags)),
-                        _ => None,
-                    })
-                    .unwrap_or_default();
-                (seq.get(), flags)
-            })
+            .map(|(seq, items)| extract_flag_entry(seq.get(), items))
             .collect())
     }
 
@@ -351,13 +436,15 @@ impl MailTransport for ImapTransport {
     }
 
     fn fetch_body(&mut self, uid: u32) -> TransportResult<Option<BodyData>> {
-        let set = format!("{uid}:*");
-        let items =
-            MacroOrMessageDataItemNames::MessageDataItemNames(vec![MessageDataItemName::BodyExt {
+        let set = uid.to_string();
+        let items = MacroOrMessageDataItemNames::MessageDataItemNames(vec![
+            MessageDataItemName::Uid,
+            MessageDataItemName::BodyExt {
                 section: None,
                 partial: None,
                 peek: true,
-            }]);
+            },
+        ]);
         let map = self.client.fetch(
             set.as_str()
                 .try_into()
@@ -365,7 +452,11 @@ impl MailTransport for ImapTransport {
             items,
             fetch_options(),
         )?;
-        let Some((_, items)) = map.into_iter().next() else {
+        // io-imap collects *every* untagged FETCH seen during the command
+        // (unsolicited flag pushes included), keyed by sequence number. Prefer
+        // exact UID match; allow a sole UID-less BodyExt response as fallback.
+        let entries: Vec<_> = map.into_values().collect();
+        let Some(items) = pick_body_items(entries, uid) else {
             return Ok(None);
         };
         let raw = items.into_iter().find_map(|item| match item {
@@ -380,16 +471,8 @@ impl MailTransport for ImapTransport {
 
         // MIME extraction happens here, in the transport layer, so the store
         // keeps raw text/html exactly as spec §3 defines; sanitization is a
-        // render-time concern (Phase 3).
-        let parsed = mail_parser::MessageParser::default().parse(&raw);
-        let (text, html) = match parsed {
-            Some(message) => (
-                message.body_text(0).map(|c| c.into_owned()),
-                message.body_html(0).map(|c| c.into_owned()),
-            ),
-            None => (None, None),
-        };
-        Ok(Some(BodyData { text, html }))
+        // render-time concern.
+        Ok(Some(super::mime::body_from_raw(&raw)))
     }
 
     fn idle_once(&mut self, timeout_secs: u64) -> TransportResult<IdleEvent> {
@@ -477,4 +560,452 @@ fn parse_flag_list(flags: &[String]) -> TransportResult<Vec<Flag<'static>>> {
             })
         })
         .collect()
+}
+
+struct RawListedFolder {
+    name: String,
+    delimiter: Option<char>,
+    attrs: Vec<String>,
+    noselect: bool,
+    subscribed: bool,
+}
+
+fn rfc6154_role(name: &str, attrs: &[String]) -> Option<SpecialRole> {
+    if name.eq_ignore_ascii_case("INBOX") {
+        return Some(SpecialRole::Inbox);
+    }
+    attrs
+        .iter()
+        .find_map(|attr| match attr.to_ascii_lowercase().as_str() {
+            "\\sent" => Some(SpecialRole::Sent),
+            "\\drafts" => Some(SpecialRole::Drafts),
+            "\\trash" => Some(SpecialRole::Trash),
+            "\\junk" => Some(SpecialRole::Junk),
+            "\\archive" => Some(SpecialRole::Archive),
+            "\\all" => Some(SpecialRole::All),
+            _ => None,
+        })
+}
+
+/// Name/path fallback heuristics used ONLY when an account omits RFC 6154
+/// `SPECIAL-USE` attributes for a given role.
+fn fallback_role_for_name(name: &str, delimiter: Option<char>) -> Option<SpecialRole> {
+    let full = name.trim().to_ascii_lowercase();
+    if full == "inbox" {
+        return Some(SpecialRole::Inbox);
+    }
+    let sep = delimiter.unwrap_or_else(|| {
+        if full.contains('.') && !full.contains('/') {
+            '.'
+        } else {
+            '/'
+        }
+    });
+    let leaf = full.rsplit(sep).next().unwrap_or(&full).trim();
+
+    match full.as_str() {
+        "[gmail]/all mail" | "[googlemail]/all mail" | "all mail" => return Some(SpecialRole::All),
+        "[gmail]/sent mail" | "[googlemail]/sent mail" => return Some(SpecialRole::Sent),
+        "[gmail]/drafts" | "[googlemail]/drafts" => return Some(SpecialRole::Drafts),
+        "[gmail]/spam" | "[googlemail]/spam" => return Some(SpecialRole::Junk),
+        "[gmail]/trash" | "[gmail]/bin" | "[googlemail]/trash" | "[googlemail]/bin" => {
+            return Some(SpecialRole::Trash)
+        }
+        "[gmail]/archive" | "[googlemail]/archive" => return Some(SpecialRole::Archive),
+        _ => {}
+    }
+
+    match leaf {
+        "sent" | "sent items" | "sent messages" | "sent mail" => Some(SpecialRole::Sent),
+        "drafts" | "draft" => Some(SpecialRole::Drafts),
+        "trash" | "deleted" | "deleted items" | "deleted messages" | "bin" => {
+            Some(SpecialRole::Trash)
+        }
+        "junk" | "junk email" | "junk e-mail" | "spam" | "bulk" | "bulk mail" => {
+            Some(SpecialRole::Junk)
+        }
+        "archive" | "archives" => Some(SpecialRole::Archive),
+        _ => None,
+    }
+}
+
+/// Filters out `\Noselect` structural nodes (such as `[Gmail]`) and resolves
+/// each selectable mailbox's special-use role: case-insensitive RFC 6154
+/// attributes always win, with exact provider name fallbacks filling only gaps.
+fn classify_listed_folders(rows: Vec<RawListedFolder>) -> Vec<FolderInfo> {
+    let selectable: Vec<RawListedFolder> = rows.into_iter().filter(|r| !r.noselect).collect();
+    let mut roles: Vec<Option<SpecialRole>> = selectable
+        .iter()
+        .map(|r| rfc6154_role(&r.name, &r.attrs))
+        .collect();
+
+    for (idx, row) in selectable.iter().enumerate() {
+        if roles[idx].is_some() {
+            continue;
+        }
+        if let Some(candidate) = fallback_role_for_name(&row.name, row.delimiter) {
+            if !roles.contains(&Some(candidate)) {
+                roles[idx] = Some(candidate);
+            }
+        }
+    }
+
+    selectable
+        .into_iter()
+        .zip(roles)
+        .map(|(r, role)| FolderInfo {
+            name: r.name,
+            role,
+            subscribed: r.subscribed,
+        })
+        .collect()
+}
+
+fn extract_header_meta<'a>(
+    seq: u32,
+    items: impl IntoIterator<Item = MessageDataItem<'a>>,
+) -> FetchedMeta {
+    let mut meta = FetchedMeta {
+        uid: seq,
+        ..Default::default()
+    };
+    for item in items {
+        match item {
+            MessageDataItem::Uid(uid) => meta.uid = uid.get(),
+            MessageDataItem::Flags(flags) => meta.flags = flags_of(flags),
+            MessageDataItem::InternalDate(date) => {
+                meta.internaldate_ms = date.as_ref().timestamp_millis();
+            }
+            MessageDataItem::Rfc822Size(size) => meta.size = u64::from(size),
+            MessageDataItem::BodyExt { data, .. } => {
+                if let Some(bytes) = data.into_option() {
+                    meta.headers = decode_header_block(&bytes);
+                }
+            }
+            _ => {}
+        }
+    }
+    meta
+}
+
+fn pick_body_items<'a, T: AsRef<[MessageDataItem<'a>]>>(entries: Vec<T>, uid: u32) -> Option<T> {
+    let mut fallback_idx = None;
+    let total = entries.len();
+    for (idx, items) in entries.iter().enumerate() {
+        let slice = items.as_ref();
+        if slice
+            .iter()
+            .any(|item| matches!(item, MessageDataItem::Uid(u) if u.get() == uid))
+        {
+            return entries.into_iter().nth(idx);
+        }
+        if total == 1
+            && !slice
+                .iter()
+                .any(|item| matches!(item, MessageDataItem::Uid(_)))
+            && slice
+                .iter()
+                .any(|item| matches!(item, MessageDataItem::BodyExt { .. }))
+        {
+            fallback_idx = Some(idx);
+        }
+    }
+    fallback_idx.and_then(|i| entries.into_iter().nth(i))
+}
+
+fn extract_flag_entry<'a>(
+    seq: u32,
+    items: impl IntoIterator<Item = MessageDataItem<'a>>,
+) -> (u32, Vec<String>) {
+    let mut uid = seq;
+    let mut flags = Vec::new();
+    for item in items {
+        match item {
+            MessageDataItem::Uid(u) => uid = u.get(),
+            MessageDataItem::Flags(f) => flags = flags_of(f),
+            _ => {}
+        }
+    }
+    (uid, flags)
+}
+
+/// Parses untagged `FETCH (... UID <u32> X-GM-THRID <dec> X-GM-MSGID <dec>)` lines
+/// returned by Gmail's `X-GM-EXT-1` raw passthrough (B-5).
+pub(crate) fn parse_gm_fetch_response(raw: &str) -> HashMap<u32, (Option<String>, Option<String>)> {
+    let mut out = HashMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('*') {
+            continue;
+        }
+        let Some(open) = trimmed.find("FETCH (") else {
+            continue;
+        };
+        let body = trimmed[open + "FETCH (".len()..]
+            .strip_suffix(')')
+            .unwrap_or(&trimmed[open + "FETCH (".len()..]);
+        let tokens: Vec<&str> = body
+            .split(|c: char| c.is_whitespace() || c == '(' || c == ')')
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut uid: Option<u32> = None;
+        let mut gm_thrid: Option<String> = None;
+        let mut gm_msgid: Option<String> = None;
+        let mut i = 0;
+        while i + 1 < tokens.len() {
+            let key = tokens[i];
+            let val = tokens[i + 1].trim_matches('"');
+            if key.eq_ignore_ascii_case("UID") {
+                uid = val.parse::<u32>().ok();
+                i += 2;
+            } else if key.eq_ignore_ascii_case("X-GM-THRID") {
+                if !val.is_empty() && val.chars().all(|c| c.is_ascii_digit()) {
+                    gm_thrid = Some(val.to_string());
+                }
+                i += 2;
+            } else if key.eq_ignore_ascii_case("X-GM-MSGID") {
+                if !val.is_empty() && val.chars().all(|c| c.is_ascii_digit()) {
+                    gm_msgid = Some(val.to_string());
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        if let Some(u) = uid {
+            if gm_thrid.is_some() || gm_msgid.is_some() {
+                out.insert(u, (gm_thrid, gm_msgid));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroU32;
+
+    #[test]
+    fn extract_header_meta_prefers_uid_item_over_sequence_number() {
+        let items = vec![
+            MessageDataItem::Rfc822Size(512),
+            MessageDataItem::Uid(NonZeroU32::new(42).unwrap()),
+        ];
+        let meta = extract_header_meta(1, items);
+        assert_eq!(meta.uid, 42);
+        assert_eq!(meta.size, 512);
+    }
+
+    #[test]
+    fn extract_flag_entry_prefers_uid_item_over_sequence_number() {
+        let seen = FlagFetch::Flag(Flag::Seen);
+        let items = vec![
+            MessageDataItem::Flags(vec![seen]),
+            MessageDataItem::Uid(NonZeroU32::new(99).unwrap()),
+        ];
+        let (uid, flags) = extract_flag_entry(2, items);
+        assert_eq!(uid, 99);
+        assert_eq!(flags, vec!["\\Seen".to_string()]);
+    }
+
+    #[test]
+    fn uses_starttls_matches_imap_scheme_only() {
+        let plain = Url::parse("imap://mail.example.com:143").unwrap();
+        let implicit = Url::parse("imaps://imap.gmail.com:993").unwrap();
+        assert!(uses_starttls(&plain));
+        assert!(!uses_starttls(&implicit));
+    }
+
+    #[test]
+    fn classify_folders_parses_case_insensitive_rfc6154_and_skips_noselect() {
+        let folders = classify_listed_folders(vec![
+            RawListedFolder {
+                name: "[Gmail]".into(),
+                delimiter: Some('/'),
+                attrs: vec!["\\HasChildren".into()],
+                noselect: true,
+                subscribed: false,
+            },
+            RawListedFolder {
+                name: "INBOX".into(),
+                delimiter: Some('/'),
+                attrs: vec![],
+                noselect: false,
+                subscribed: true,
+            },
+            RawListedFolder {
+                name: "[Gmail]/Gesendet".into(),
+                delimiter: Some('/'),
+                attrs: vec!["\\SENT".into()],
+                noselect: false,
+                subscribed: true,
+            },
+            RawListedFolder {
+                name: "Custom Sent Archive".into(),
+                delimiter: Some('/'),
+                attrs: vec![],
+                noselect: false,
+                subscribed: true,
+            },
+            RawListedFolder {
+                name: "[Gmail]/Entwuerfe".into(),
+                delimiter: Some('/'),
+                attrs: vec!["\\drafts".into()],
+                noselect: false,
+                subscribed: true,
+            },
+            RawListedFolder {
+                name: "[Gmail]/Alle Nachrichten".into(),
+                delimiter: Some('/'),
+                attrs: vec!["\\all".into()],
+                noselect: false,
+                subscribed: true,
+            },
+            RawListedFolder {
+                name: "[Gmail]/Spam".into(),
+                delimiter: Some('/'),
+                attrs: vec!["\\JUNK".into()],
+                noselect: false,
+                subscribed: false,
+            },
+            RawListedFolder {
+                name: "[Gmail]/Papierkorb".into(),
+                delimiter: Some('/'),
+                attrs: vec!["\\trash".into()],
+                noselect: false,
+                subscribed: false,
+            },
+        ]);
+
+        assert!(
+            folders.iter().all(|f| f.name != "[Gmail]"),
+            "Noselect parent excluded"
+        );
+        let role_of = |name: &str| folders.iter().find(|f| f.name == name).unwrap().role;
+        assert_eq!(role_of("INBOX"), Some(SpecialRole::Inbox));
+        assert_eq!(role_of("[Gmail]/Gesendet"), Some(SpecialRole::Sent));
+        assert_eq!(role_of("[Gmail]/Entwuerfe"), Some(SpecialRole::Drafts));
+        assert_eq!(role_of("[Gmail]/Alle Nachrichten"), Some(SpecialRole::All));
+        assert_eq!(role_of("[Gmail]/Spam"), Some(SpecialRole::Junk));
+        assert_eq!(role_of("[Gmail]/Papierkorb"), Some(SpecialRole::Trash));
+    }
+
+    #[test]
+    fn classify_folders_falls_back_by_provider_names_without_overriding_rfc6154() {
+        let outlook_style = classify_listed_folders(vec![
+            RawListedFolder {
+                name: "INBOX".into(),
+                delimiter: Some('/'),
+                attrs: vec![],
+                noselect: false,
+                subscribed: true,
+            },
+            RawListedFolder {
+                name: "Sent Items".into(),
+                delimiter: Some('/'),
+                attrs: vec![],
+                noselect: false,
+                subscribed: true,
+            },
+            RawListedFolder {
+                name: "Deleted Items".into(),
+                delimiter: Some('/'),
+                attrs: vec![],
+                noselect: false,
+                subscribed: true,
+            },
+            RawListedFolder {
+                name: "Junk Email".into(),
+                delimiter: Some('/'),
+                attrs: vec![],
+                noselect: false,
+                subscribed: true,
+            },
+            RawListedFolder {
+                name: "Archive".into(),
+                delimiter: Some('/'),
+                attrs: vec![],
+                noselect: false,
+                subscribed: true,
+            },
+            // Yahoo style Bulk Mail + Zoho Spam + custom duplicate folder test
+            RawListedFolder {
+                name: "Sent".into(),
+                delimiter: Some('/'),
+                attrs: vec![],
+                noselect: false,
+                subscribed: true,
+            },
+        ]);
+        let role_of = |name: &str| outlook_style.iter().find(|f| f.name == name).unwrap().role;
+        assert_eq!(role_of("Sent Items"), Some(SpecialRole::Sent));
+        assert_eq!(role_of("Deleted Items"), Some(SpecialRole::Trash));
+        assert_eq!(role_of("Junk Email"), Some(SpecialRole::Junk));
+        assert_eq!(role_of("Archive"), Some(SpecialRole::Archive));
+        // Secondary "Sent" does not hijack already-claimed SentItems fallback.
+        assert_eq!(role_of("Sent"), None);
+
+        // RFC 6154 localized Sent wins over an unflagged "Sent" folder.
+        let rfc_wins = classify_listed_folders(vec![
+            RawListedFolder {
+                name: "Sent".into(),
+                delimiter: Some('/'),
+                attrs: vec![],
+                noselect: false,
+                subscribed: true,
+            },
+            RawListedFolder {
+                name: "Envoye".into(),
+                delimiter: Some('/'),
+                attrs: vec!["\\Sent".into()],
+                noselect: false,
+                subscribed: true,
+            },
+        ]);
+        assert_eq!(rfc_wins[0].role, None);
+        assert_eq!(rfc_wins[1].role, Some(SpecialRole::Sent));
+    }
+
+    #[test]
+    fn parse_gm_fetch_response_extracts_thrid_and_msgid_by_uid() {
+        let raw = concat!(
+            "* 1 FETCH (X-GM-THRID 1789000000000001 X-GM-MSGID 1789000000000101 UID 42)\r\n",
+            "* 2 FETCH (UID 43 X-GM-MSGID 1789000000000102 X-GM-THRID 1789000000000002)\r\n",
+            "XGM1 OK Success\r\n",
+        );
+        let parsed = parse_gm_fetch_response(raw);
+        assert_eq!(
+            parsed.get(&42),
+            Some(&(
+                Some("1789000000000001".to_string()),
+                Some("1789000000000101".to_string()),
+            ))
+        );
+        assert_eq!(
+            parsed.get(&43),
+            Some(&(
+                Some("1789000000000002".to_string()),
+                Some("1789000000000102".to_string()),
+            ))
+        );
+    }
+
+    #[test]
+    fn pick_body_items_handles_explicit_uid_and_uidless_fallback() {
+        use io_imap::types::core::NString;
+        let body_bytes: Vec<u8> = b"body".to_vec();
+        let make_body = || MessageDataItem::BodyExt {
+            section: None,
+            origin: None,
+            data: NString::try_from(body_bytes.as_slice()).unwrap(),
+        };
+        let wrong_uid = vec![MessageDataItem::Uid(99u32.try_into().unwrap()), make_body()];
+        let right_uid = vec![MessageDataItem::Uid(42u32.try_into().unwrap()), make_body()];
+        assert!(pick_body_items(vec![wrong_uid.clone()], 42).is_none());
+        assert!(pick_body_items(vec![wrong_uid, right_uid], 42).is_some());
+
+        let uidless = vec![make_body()];
+        assert!(pick_body_items(vec![uidless], 42).is_some());
+    }
 }

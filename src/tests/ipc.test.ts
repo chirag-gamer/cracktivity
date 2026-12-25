@@ -21,6 +21,7 @@ const thread = (n: number): ThreadRow => ({
   unread_count: 1,
   starred: false,
   importance: "important",
+  muted: false,
 });
 
 describe("ipc client", () => {

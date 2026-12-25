@@ -5,6 +5,7 @@
 pub mod dao;
 pub mod dek;
 pub mod queries;
+pub mod repair;
 pub mod schema;
 
 use std::path::Path;
@@ -12,7 +13,7 @@ use std::path::Path;
 use rusqlite::Connection;
 
 pub const DB_FILE: &str = "mail.db";
-const BUSY_TIMEOUT_MS: i64 = 5000;
+const BUSY_TIMEOUT_MS: i64 = 10_000;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -38,6 +39,9 @@ pub enum StoreError {
     /// A requested row (draft, message, …) does not exist.
     #[error("row not found")]
     NotFound,
+    /// The row exists in a conflicting lifecycle state (e.g., already sending).
+    #[error("{0}")]
+    Conflict(String),
 }
 
 #[derive(Debug)]
@@ -65,9 +69,15 @@ impl Store {
             r.get::<_, i64>(0)
         })?;
 
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "foreign_keys", true)?;
         conn.pragma_update(None, "busy_timeout", BUSY_TIMEOUT_MS)?;
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap_or_default();
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            conn.pragma_update(None, "journal_mode", "WAL")?;
+        }
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "foreign_keys", true)?;
         migrate(&conn)?;
 
         Ok(Store {
@@ -89,16 +99,206 @@ fn migrate(conn: &Connection) -> Result<(), StoreError> {
         if version >= target {
             continue;
         }
-        conn.execute_batch(&format!(
-            "BEGIN;
-             {sql};
-             INSERT INTO audit_log(at, actor, action, detail_json)
-               VALUES (strftime('%s','now')*1000, 'user', 'migrate', json_object('migration', '{name}', 'version', {target}));
-             PRAGMA user_version = {target};
-             COMMIT;"
-        ))?;
+        // SQL and any Rust repair step share one transaction: a kill mid-way
+        // leaves the previous user_version and the whole step re-runs.
+        conn.execute_batch("BEGIN;")?;
+        let step = (|| -> Result<(), StoreError> {
+            conn.execute_batch(sql)?;
+            let repaired = if target == 7 {
+                let r = repair::run_v7(conn)?;
+                format!(
+                    ", 'bodies_cleared', {}, 'headers_decoded', {}",
+                    r.bodies_cleared, r.headers_decoded
+                )
+            } else {
+                String::new()
+            };
+            conn.execute_batch(&format!(
+                "INSERT INTO audit_log(at, actor, action, detail_json)
+                   VALUES (strftime('%s','now')*1000, 'user', 'migrate', json_object('migration', '{name}', 'version', {target}{repaired}));
+                 PRAGMA user_version = {target};"
+            ))?;
+            Ok(())
+        })();
+        match step {
+            Ok(()) => conn.execute_batch("COMMIT;")?,
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(e);
+            }
+        }
     }
     Ok(())
+}
+
+/// In-memory, fully migrated connection for unit tests that exercise SQL
+/// only. No SQLCipher key and therefore no Credential Manager entry is
+/// created (RC-17: tests must not pollute the user's vault).
+#[cfg(test)]
+pub fn migrated_memory_conn() -> Connection {
+    let conn = Connection::open_in_memory().expect("in-memory db");
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    migrate(&conn).expect("migrations apply");
+    conn
+}
+
+#[cfg(test)]
+mod phase11 {
+    use super::*;
+
+    #[test]
+    fn migrations_reach_latest_version_on_empty_db() {
+        let conn = migrated_memory_conn();
+        let v: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v as usize, schema::MIGRATIONS.len());
+        for table in [
+            "thread_state",
+            "thread_summaries",
+            "inline_parts",
+            "calendar_events",
+            "templates",
+            "rules",
+        ] {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    [table],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "{table}");
+        }
+    }
+
+    fn seed_account(conn: &Connection) -> (i64, i64) {
+        let acc = dao::add_account(
+            conn,
+            &dao::NewAccount {
+                provider: "gmail",
+                email: "me@example.com",
+                display_name: None,
+                auth_type: "app_password",
+                credential_ref: "x",
+                imap_host: None,
+                imap_port: None,
+                smtp_host: None,
+                smtp_port: None,
+            },
+        )
+        .unwrap();
+        dao::upsert_folder(
+            conn,
+            acc,
+            "INBOX",
+            Some("inbox"),
+            &dao::FolderUpsert {
+                uidvalidity: 1,
+                uidnext: 100,
+                highestmodseq: None,
+            },
+        )
+        .unwrap();
+        let folder = dao::folder_state_by_name(conn, acc, "INBOX")
+            .unwrap()
+            .unwrap()
+            .id;
+        (acc, folder)
+    }
+
+    fn insert(conn: &Connection, acc: i64, folder: i64, uid: u32, mid: &str, subject: &str) -> i64 {
+        dao::insert_messages(
+            conn,
+            acc,
+            folder,
+            &[dao::NewMessage {
+                uid,
+                message_id: Some(mid.into()),
+                subject: Some(subject.into()),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        dao::message_id_by_uid(conn, folder, uid).unwrap().unwrap()
+    }
+
+    #[test]
+    fn repair_clears_bodies_shared_by_distinct_messages() {
+        let conn = migrated_memory_conn();
+        let (acc, folder) = seed_account(&conn);
+        let poisoned = "<p>I sent the last email</p>";
+        let a = insert(&conn, acc, folder, 1, "<a@x>", "Receipt");
+        let b = insert(&conn, acc, folder, 2, "<b@x>", "Security alert");
+        let c = insert(&conn, acc, folder, 3, "<c@x>", "Tip4Serv");
+        let ok = insert(&conn, acc, folder, 4, "<d@x>", "Own body");
+        for id in [a, b, c] {
+            dao::set_body(&conn, id, None, Some(poisoned), "I sent the last email").unwrap();
+        }
+        dao::set_body(&conn, ok, Some("hello"), None, "hello").unwrap();
+        let cleared = repair::repair_poisoned_bodies(&conn).unwrap();
+        assert_eq!(cleared, 3);
+        let kept: Option<String> = conn
+            .query_row("SELECT body_text FROM messages WHERE id = ?1", [ok], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(kept.as_deref(), Some("hello"));
+        let left: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM messages WHERE body_html IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn repair_keeps_true_duplicates_with_same_subject() {
+        let conn = migrated_memory_conn();
+        let (acc, folder) = seed_account(&conn);
+        // Google really sends the same mail twice (RC-14): same subject, so
+        // a shared body is legitimate and is not cleared.
+        let a = insert(&conn, acc, folder, 1, "<a@g>", "Update your tax info");
+        let b = insert(&conn, acc, folder, 2, "<b@g>", "Update your tax info");
+        for id in [a, b] {
+            dao::set_body(&conn, id, None, Some("<p>tax</p>"), "tax").unwrap();
+        }
+        assert_eq!(repair::repair_poisoned_bodies(&conn).unwrap(), 0);
+    }
+
+    #[test]
+    fn repair_decodes_stored_encoded_subjects_and_names() {
+        let conn = migrated_memory_conn();
+        let (acc, folder) = seed_account(&conn);
+        let id = insert(
+            &conn,
+            acc,
+            folder,
+            1,
+            "<e@x>",
+            "=?utf-8?Q?=F0=9F=A6=96=20ARK?=",
+        );
+        conn.execute(
+            "UPDATE messages SET from_json = ?2 WHERE id = ?1",
+            rusqlite::params![
+                id,
+                r#"[{"name":"=?UTF-8?B?SnlvdGkgdmlhIE1lc3Nlbmdlcg==?=","email":"n@fb.com"}]"#
+            ],
+        )
+        .unwrap();
+        assert_eq!(repair::repair_encoded_headers(&conn).unwrap(), 1);
+        let (subject, from): (String, String) = conn
+            .query_row(
+                "SELECT subject, from_json FROM messages WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(subject, "🦖 ARK");
+        assert!(from.contains("Jyoti via Messenger"), "{from}");
+    }
 }
 
 #[cfg(test)]

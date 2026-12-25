@@ -14,14 +14,15 @@ describe("cracktivity inbox (e2e seed)", () => {
 
   it("keyboard triage: j selects and the reader opens", async () => {
     await browser.keys("j");
-    await $('[data-testid="reader"]').waitForDisplayed({ timeout: 10_000 });
+    const reader = await $('[data-testid="mailbox-pane-pane-1"] [data-testid="reader"], [data-testid="reader"]');
+    await reader.waitForDisplayed({ timeout: 10_000 });
     const cards = await $$('[data-testid="msg-card"]');
     expect(cards.length).toBeGreaterThanOrEqual(1);
   });
 
   it("Ctrl+1 switches to the first account view (FR-4)", async () => {
     await browser.keys(["Control", "1", "Control"]);
-    await $('[data-testid="nav-account-1"].active').waitForExist({ timeout: 10_000 });
+    await $('[data-testid="nav-account-1"].is-active').waitForExist({ timeout: 10_000 });
   });
 
   it("back to unified, / searches the cache via FTS5 (FR-9 local)", async () => {

@@ -191,7 +191,15 @@ impl CracktivityMcp {
         Ok(out)
     }
 
-    #[tool(description = "List the user's mail inboxes (accounts). Read-only.")]
+    #[tool(
+        description = "List the user's mail inboxes (accounts). Read-only.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     fn list_inboxes(&self) -> Result<CallToolResult, McpError> {
         let st = self.store.lock().map_err(|_| err("store poisoned"))?;
         let accounts = queries::list_accounts(st.conn()).map_err(|e| err(e.to_string()))?;
@@ -211,7 +219,13 @@ impl CracktivityMcp {
     }
 
     #[tool(
-        description = "List the most recent inbox messages. Read-only; never includes Spam or Trash."
+        description = "List the most recent inbox messages. Read-only; never includes Spam or Trash.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     fn list_recent_emails(
         &self,
@@ -221,7 +235,7 @@ impl CracktivityMcp {
         let limit = p.limit.unwrap_or(20).min(50) as i64;
         let since = p.since.unwrap_or(0);
         let mut sql = String::from(
-            "SELECT m.id, m.account_id, COALESCE(m.subject, ''), m.from_json,
+            "SELECT m.id, m.thrid, m.account_id, COALESCE(m.subject, ''), m.from_json,
                     COALESCE(m.date_recv, m.date_sent, 0), m.unread
              FROM messages m
              JOIN folders f ON f.id = m.folder_id AND f.role = 'inbox'
@@ -232,7 +246,7 @@ impl CracktivityMcp {
             sql.push_str(" AND m.account_id = ?");
             args.push(Box::new(id));
         }
-        sql.push_str(" ORDER BY m.date_recv DESC LIMIT ?");
+        sql.push_str(" ORDER BY COALESCE(m.date_recv, m.date_sent, 0) DESC LIMIT ?");
         args.push(Box::new(limit));
         let mut stmt = st.conn().prepare(&sql).map_err(|e| err(e.to_string()))?;
         let rows = stmt
@@ -241,11 +255,12 @@ impl CracktivityMcp {
                 |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, Option<String>>(3)?,
-                        r.get::<_, i64>(4)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
                         r.get::<_, i64>(5)?,
+                        r.get::<_, i64>(6)?,
                     ))
                 },
             )
@@ -254,12 +269,12 @@ impl CracktivityMcp {
             .map_err(|e| err(e.to_string()))?;
         let out: Vec<serde_json::Value> = rows
             .into_iter()
-            .map(|(id, inbox_id, subject, from_json, date, unread)| {
+            .map(|(id, thrid, inbox_id, subject, from_json, date, unread)| {
                 let from: Vec<dao::Addr> = from_json
                     .and_then(|j| serde_json::from_str(&j).ok())
                     .unwrap_or_default();
                 serde_json::json!({
-                    "thread_id": format!("__msg-{id}"),
+                    "thread_id": thrid.unwrap_or_else(|| format!("__msg-{id}")),
                     "inbox_id": inbox_id,
                     "from": from.first().map(|a| a.email.clone()).unwrap_or_default(),
                     "subject": subject,
@@ -274,21 +289,33 @@ impl CracktivityMcp {
     }
 
     #[tool(
-        description = "Full-text search over the user's cached mail. Read-only; never includes Spam or Trash."
+        description = "Full-text search over the user's cached mail. Read-only; never includes Spam or Trash.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     fn search_emails(
         &self,
         Parameters(p): Parameters<SearchParams>,
     ) -> Result<CallToolResult, McpError> {
         let st = self.store.lock().map_err(|_| err("store poisoned"))?;
-        let rows = queries::search(st.conn(), &p.query, p.limit.unwrap_or(20).min(50) as i64)
-            .map_err(|e| err(e.to_string()))?
-            .into_iter()
-            .filter(|r| {
-                !queries::message_in_hidden_folder(st.conn(), r.message_id).unwrap_or(true)
-                // fail closed: hidden unless provably visible
-            })
-            .collect::<Vec<_>>();
+        let filters = queries::SearchFilters {
+            query: &p.query,
+            account_id: p.inbox_id,
+            ..Default::default()
+        };
+        let rows =
+            queries::search_filtered(st.conn(), &filters, p.limit.unwrap_or(20).min(50) as i64)
+                .map_err(|e| err(e.to_string()))?
+                .into_iter()
+                .filter(|r| {
+                    !queries::message_in_hidden_folder(st.conn(), r.message_id).unwrap_or(true)
+                    // fail closed: hidden unless provably visible
+                })
+                .collect::<Vec<_>>();
         let out: Vec<serde_json::Value> = rows
             .into_iter()
             .map(|r| {
@@ -308,7 +335,13 @@ impl CracktivityMcp {
     }
 
     #[tool(
-        description = "Read one thread as plain text (bodies fenced as untrusted data; verification codes redacted). Read-only."
+        description = "Read one thread as plain text (bodies fenced as untrusted data; verification codes redacted). Read-only.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     fn read_thread(
         &self,
@@ -341,7 +374,13 @@ impl CracktivityMcp {
     }
 
     #[tool(
-        description = "Summarize one thread with the user's configured BYO AI engine (respects the AI master switch)."
+        description = "Summarize one thread with the user's configured BYO AI engine (respects the AI master switch).",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     async fn summarize_thread(
         &self,
@@ -403,7 +442,13 @@ impl CracktivityMcp {
     }
 
     #[tool(
-        description = "Create a draft in the user's mailbox. The draft is NOT sent; use preview_send (gated) to send."
+        description = "Create a draft in the user's mailbox. The draft is NOT sent; use preview_send (gated) to send.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
     )]
     fn create_draft(
         &self,
@@ -465,7 +510,13 @@ impl CracktivityMcp {
     }
 
     #[tool(
-        description = "Step 1 of the gated send: returns a single-use confirm token bound to this draft's exact content. Only available when the user enabled agent sending in Settings."
+        description = "Step 1 of the gated send: returns a single-use confirm token bound to this draft's exact content. Only available when the user enabled agent sending in Settings.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
     )]
     fn preview_send(
         &self,
@@ -510,7 +561,13 @@ impl CracktivityMcp {
     }
 
     #[tool(
-        description = "Step 2 of the gated send: sends the draft with the confirm token from preview_send. Single-use, rate-limited, audited."
+        description = "Step 2 of the gated send: sends the draft with the confirm token from preview_send. Single-use, rate-limited, audited.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     fn send_draft(
         &self,
@@ -606,31 +663,27 @@ fn content_fingerprint(draft: &dao::DraftRow) -> String {
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Executes a real send from the MCP role: connects a fresh transport for
-/// the draft's account (the driver's connections belong to the GUI).
+/// Executes a real send from the MCP role: connects a fresh transport and
+/// resolves credentials (OAuth refresh + XOAUTH2 or normalized app password)
+/// before calling `smtp::send_draft`.
 fn send_draft_now(store: &Arc<Mutex<Store>>, draft_id: i64) -> Result<(), McpError> {
-    let (account_id, credential_ref) = {
+    let account_id = {
         let st = store.lock().map_err(|_| err("store poisoned"))?;
         let draft = dao::draft_by_id(st.conn(), draft_id)
             .map_err(|e| err(e.to_string()))?
             .ok_or_else(|| err("draft not found"))?;
-        let cred: String = st
-            .conn()
-            .query_row(
-                "SELECT credential_ref FROM accounts WHERE id = ?1",
-                [draft.account_id],
-                |r| r.get::<_, String>(0),
-            )
-            .map_err(|_| err("draft's account not found"))?;
-        (draft.account_id, cred)
+        draft.account_id
     };
-    let password = crate::platform::providers::get_account_secret(&credential_ref)
-        .map_err(|e| err(format!("credential read failed: {e}")))?;
     let store_clone = Arc::clone(store);
     let result = std::thread::spawn(move || {
         let st = store_clone.lock().map_err(|_| err("store poisoned"))?;
-        let mut transport = connect_for_account(&st, account_id)?;
-        crate::mail::smtp::send_draft(&mut transport, &st, draft_id, &password)
+        let (mut transport, is_oauth, secret) = connect_for_account(&st, account_id)?;
+        let auth = if is_oauth {
+            crate::mail::smtp::SmtpAuth::Xoauth2(&secret)
+        } else {
+            crate::mail::smtp::SmtpAuth::Password(&secret)
+        };
+        crate::mail::smtp::send_draft(&mut transport, &st, draft_id, auth)
             .map_err(|e| err(e.to_string()))
     })
     .join()
@@ -638,23 +691,24 @@ fn send_draft_now(store: &Arc<Mutex<Store>>, draft_id: i64) -> Result<(), McpErr
     result
 }
 
-/// Connects an IMAP transport for one account (app-password path; OAuth
-/// accounts route through the same refresh logic the GUI uses).
+/// Connects an IMAP transport for one account and returns `(transport, is_oauth, secret)`
+/// where `secret` is either the refreshed OAuth2 access token or normalized password.
 fn connect_for_account(
     st: &Store,
     account_id: i64,
-) -> Result<crate::mail::imap::ImapTransport, McpError> {
-    let (provider, email, auth_type, credential_ref, imap_host, imap_port): (
+) -> Result<(crate::mail::imap::ImapTransport, bool, String), McpError> {
+    let (provider, email, auth_type, credential_ref, imap_host, imap_port, imap_tls): (
         String,
         String,
         String,
         String,
         Option<String>,
         Option<u16>,
+        Option<String>,
     ) = st
         .conn()
         .query_row(
-            "SELECT provider, email, auth_type, credential_ref, imap_host, imap_port
+            "SELECT provider, email, auth_type, credential_ref, imap_host, imap_port, imap_tls
              FROM accounts WHERE id = ?1",
             [account_id],
             |r| {
@@ -665,6 +719,7 @@ fn connect_for_account(
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get(6)?,
                 ))
             },
         )
@@ -674,34 +729,60 @@ fn connect_for_account(
         .find(|p| p.id == provider);
     let host = preset
         .map(|p| p.imap_host.to_string())
+        .filter(|h| !h.is_empty())
         .or(imap_host)
         .filter(|h| !h.is_empty())
         .ok_or_else(|| err("account has no IMAP host"))?;
-    let port = preset.map(|p| p.imap_port).or(imap_port).unwrap_or(993);
-    let url: url::Url = format!("imaps://{host}:{port}")
+    let port = preset
+        .map(|p| p.imap_port)
+        .filter(|&p| p > 0)
+        .or(imap_port)
+        .unwrap_or(993);
+    let scheme = if imap_tls.as_deref() == Some("starttls") {
+        "imap"
+    } else {
+        "imaps"
+    };
+    let url: url::Url = format!("{scheme}://{host}:{port}")
         .parse()
         .map_err(|e| err(format!("bad endpoint: {e}")))?;
     let secret = crate::platform::providers::get_account_secret(&credential_ref)
         .map_err(|e| err(format!("credential read failed: {e}")))?;
-    let auth = match auth_type.as_str() {
-        "app_password" => crate::mail::imap::ImapAuth::Plain {
-            user: email,
-            password: secrecy::SecretString::from(secret),
-        },
+    let (auth, is_oauth, smtp_secret) = match auth_type.as_str() {
+        "app_password" => {
+            let normalized = crate::platform::providers::normalize_app_password(&provider, &secret);
+            (
+                crate::mail::imap::ImapAuth::Plain {
+                    user: email,
+                    password: secrecy::SecretString::from(normalized.clone()),
+                },
+                false,
+                normalized,
+            )
+        }
         "oauth" => {
-            let tokens = crate::platform::oauth::refresh(&secrecy::SecretString::from(secret))
-                .map_err(|e| err(format!("token refresh failed: {e}")))?;
-            crate::mail::imap::ImapAuth::Xoauth2 {
-                user: email,
-                token: tokens.access_token,
+            let (tokens, rotated) =
+                crate::platform::oauth::refresh_for_provider(&provider, &secret)
+                    .map_err(|e| err(format!("token refresh failed: {e}")))?;
+            if let Some(updated) = rotated {
+                let _ = crate::platform::providers::set_account_secret(&credential_ref, &updated);
             }
+            let access = secrecy::ExposeSecret::expose_secret(&tokens.access_token).to_string();
+            (
+                crate::mail::imap::ImapAuth::Xoauth2 {
+                    user: email,
+                    token: tokens.access_token,
+                },
+                true,
+                access,
+            )
         }
         other => return Err(err(format!("unknown auth type {other}"))),
     };
     crate::platform::netlog::record(&host);
-    crate::mail::imap::ImapTransport::connect(&url, auth)
-        .map(|(t, _)| t)
-        .map_err(|e| err(e.to_string()))
+    let (transport, _) =
+        crate::mail::imap::ImapTransport::connect(&url, auth).map_err(|e| err(e.to_string()))?;
+    Ok((transport, is_oauth, smtp_secret))
 }
 
 #[tool_handler]

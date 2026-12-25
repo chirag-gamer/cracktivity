@@ -168,6 +168,7 @@ impl MailTransport for MockTransport {
                     size: m.size,
                     headers: m.headers.clone(),
                     thrid: m.thrid.clone(),
+                    x_gm_msgid: None,
                 }
             })
             .collect())
@@ -267,7 +268,7 @@ impl MailTransport for MockTransport {
                 thrid: None,
                 body: BodyData {
                     text: Some(String::from_utf8_lossy(message).into_owned()),
-                    html: None,
+                    ..Default::default()
                 },
                 internaldate_ms: 0,
                 size: message.len() as u64,
@@ -305,5 +306,22 @@ impl MailTransport for MockTransport {
             })
             .map(|(uid, _)| *uid)
             .collect())
+    }
+
+    fn status_unseen(&mut self, mailbox: &str) -> TransportResult<(u32, u32)> {
+        self.tick()?;
+        let mb = self
+            .mailboxes
+            .iter()
+            .find(|m| m.name == mailbox)
+            .or_else(|| self.mailboxes.first())
+            .ok_or_else(|| TransportError::Protocol("mock has no mailboxes".into()))?;
+        let messages = mb.messages.len() as u32;
+        let unseen = mb
+            .messages
+            .values()
+            .filter(|m| !m.flags.iter().any(|f| f == "\\Seen"))
+            .count() as u32;
+        Ok((messages, unseen))
     }
 }

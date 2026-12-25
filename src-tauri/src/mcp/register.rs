@@ -77,6 +77,35 @@ pub fn config_path(client: Client) -> Result<PathBuf, String> {
     })
 }
 
+/// Returns `[ { id, label, path } ]` for every supported MCP client so the UI
+/// and subagent prompt builder can show resolved local config locations.
+pub fn all_config_paths() -> Vec<serde_json::Value> {
+    let clients = [
+        ("claude_desktop", Client::ClaudeDesktop),
+        ("claude_code", Client::ClaudeCode),
+        ("codex", Client::Codex),
+        ("cursor", Client::Cursor),
+    ];
+    clients
+        .into_iter()
+        .map(|(id, c)| {
+            let path = config_path(c)
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            serde_json::json!({
+                "id": id,
+                "label": c.label(),
+                "path": path,
+            })
+        })
+        .collect()
+}
+
+/// Escapes a basic TOML string value (backslashes and double quotes).
+fn escape_toml_basic_string(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
 /// The entry this app registers, per client config dialect.
 fn json_entry(exe: &str) -> serde_json::Value {
     serde_json::json!({
@@ -158,8 +187,9 @@ fn merge_toml_mcp_server(existing: &str, exe: &str) -> String {
     if !result.is_empty() && !result.ends_with('\n') {
         result.push('\n');
     }
+    let escaped_exe = escape_toml_basic_string(exe);
     result.push_str(&format!(
-        "\n[mcp_servers.cracktivity]\ncommand = \"{exe}\"\nargs = [\"--mcp\"]\n"
+        "\n[mcp_servers.cracktivity]\ncommand = \"{escaped_exe}\"\nargs = [\"--mcp\"]\n"
     ));
     result
 }
@@ -202,7 +232,7 @@ mod tests {
         let once = merge_toml_mcp_server(existing, "C:\\cracktivity.exe");
         assert!(once.contains("[profile.default]"));
         assert!(once.contains("[mcp_servers.cracktivity]"));
-        assert!(once.contains(r#"command = "C:\cracktivity.exe""#));
+        assert!(once.contains(r#"command = "C:\\cracktivity.exe""#));
         // Re-running does not duplicate the table.
         let twice = merge_toml_mcp_server(&once, "C:\\cracktivity.exe");
         assert_eq!(

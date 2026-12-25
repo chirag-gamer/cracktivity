@@ -228,10 +228,150 @@ pub const V5: &str = r"
 ALTER TABLE sender_stats ADD COLUMN show_images INTEGER;
 ";
 
+/// v6 — per-account IMAP TLS mode (`"imaps"` / `"starttls"`) and optional
+/// distinct SMTP auth username (for relays whose login differs from `From`).
+pub const V6: &str = r"
+ALTER TABLE accounts ADD COLUMN imap_tls TEXT;
+ALTER TABLE accounts ADD COLUMN smtp_username TEXT;
+";
+
+/// v7 — Phase 11 (D-055): Gmail message identity, server unread snapshot,
+/// account appearance + notification mode + error kind, Undo Send hold,
+/// per-thread snooze/mute state, AI summary cache, inline `cid:` parts.
+/// The Rust repair step (`store::repair::run_v7`) runs in the same
+/// transaction (poisoned bodies + RFC 2047 headers).
+pub const V7: &str = r"
+ALTER TABLE messages ADD COLUMN x_gm_msgid TEXT;
+CREATE INDEX idx_messages_xgm ON messages(account_id, x_gm_msgid);
+ALTER TABLE folders ADD COLUMN server_unseen INTEGER;
+ALTER TABLE folders ADD COLUMN server_messages INTEGER;
+ALTER TABLE accounts ADD COLUMN initials TEXT;
+ALTER TABLE accounts ADD COLUMN notify_mode TEXT NOT NULL DEFAULT 'all'
+  CHECK(notify_mode IN ('all','important','muted'));
+ALTER TABLE accounts ADD COLUMN last_error_kind TEXT;
+ALTER TABLE drafts ADD COLUMN send_after INTEGER;
+CREATE TABLE thread_state(
+  account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  thrid TEXT NOT NULL,
+  snoozed_until INTEGER,
+  resurfaced_at INTEGER,
+  muted INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY(account_id, thrid)
+);
+CREATE TABLE thread_summaries(
+  account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  thrid TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  engine TEXT NOT NULL,
+  model TEXT,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY(account_id, thrid)
+);
+CREATE TABLE inline_parts(
+  message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  cid TEXT NOT NULL,
+  mime TEXT NOT NULL,
+  data BLOB NOT NULL,
+  PRIMARY KEY(message_id, cid)
+);
+";
+
+/// v8 — invite-only calendar (FR-38, D-055): one row per (account, UID,
+/// RECURRENCE-ID); higher SEQUENCE wins, CANCEL marks status.
+pub const V8: &str = r"
+CREATE TABLE calendar_events(
+  id INTEGER PRIMARY KEY,
+  account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+  uid TEXT NOT NULL,
+  recurrence_id TEXT NOT NULL DEFAULT '',
+  sequence INTEGER NOT NULL DEFAULT 0,
+  method TEXT NOT NULL,
+  status TEXT NOT NULL,
+  summary TEXT,
+  location TEXT,
+  description TEXT,
+  organizer TEXT,
+  organizer_cn TEXT,
+  attendees_json TEXT,
+  dtstart_utc INTEGER NOT NULL,
+  dtend_utc INTEGER,
+  all_day INTEGER NOT NULL DEFAULT 0,
+  tzid TEXT,
+  rrule TEXT,
+  exdates_json TEXT,
+  join_url TEXT,
+  my_partstat TEXT,
+  raw_ics TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE(account_id, uid, recurrence_id)
+);
+CREATE INDEX idx_calendar_start ON calendar_events(dtstart_utc);
+";
+
+/// v9 — thread_list speed indexes (Phase B5).
+pub const V9: &str = r"
+CREATE INDEX IF NOT EXISTS idx_messages_folder_sort
+  ON messages(folder_id, COALESCE(date_recv, date_sent, 0) DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_thrid_folder
+  ON messages(thrid, folder_id);
+";
+
+/// v10 — Phase D productivity: per-account signature, message templates,
+/// local arrival rules, and sender block/screener flags on `sender_stats`
+/// (distinct from the tracker `blocklist` table).
+pub const V10: &str = r"
+ALTER TABLE accounts ADD COLUMN signature TEXT;
+CREATE TABLE templates(
+  id INTEGER PRIMARY KEY,
+  account_id INTEGER REFERENCES accounts(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  subject TEXT NOT NULL DEFAULT '',
+  body_text TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE rules(
+  id INTEGER PRIMARY KEY,
+  account_id INTEGER REFERENCES accounts(id) ON DELETE CASCADE,
+  name TEXT NOT NULL DEFAULT '',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  match_json TEXT NOT NULL,
+  action_json TEXT NOT NULL,
+  position INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+ALTER TABLE sender_stats ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE sender_stats ADD COLUMN screened INTEGER NOT NULL DEFAULT 0;
+";
+
+/// v11 — Phase G local snooze (FR-37 / D-062): reply-cancel preference and
+/// `snoozed_until` lookup index for the 1s scheduler tick.
+pub const V11: &str = r"
+ALTER TABLE thread_state ADD COLUMN snooze_return_on_reply INTEGER NOT NULL DEFAULT 1;
+CREATE INDEX IF NOT EXISTS idx_thread_state_snoozed ON thread_state(snoozed_until);
+";
+
+/// v12 — Composite lookup indexes for Gmail All-Mail archive exclusion (`message_id` / `thrid` per account).
+pub const V12: &str = r"
+CREATE INDEX IF NOT EXISTS idx_messages_account_msgid ON messages(account_id, message_id);
+CREATE INDEX IF NOT EXISTS idx_messages_account_thrid ON messages(account_id, thrid);
+";
+
 pub const MIGRATIONS: &[(&str, &str)] = &[
     ("1_create_core_schema", V1),
     ("2_account_imap_host", V2),
     ("3_opened_at_and_cleanup_index", V3),
     ("4_account_smtp_host", V4),
     ("5_sender_show_images", V5),
+    ("6_account_transport_options", V6),
+    ("7_phase11_integrity_and_features", V7),
+    ("8_calendar_invites", V8),
+    ("9_thread_list_indexes", V9),
+    ("10_signatures_templates_rules_screener", V10),
+    ("11_snooze_indexes_and_reply_flag", V11),
+    ("12_archive_lookup_indexes", V12),
 ];

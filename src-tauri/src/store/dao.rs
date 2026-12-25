@@ -13,6 +13,68 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+fn is_busy_store_err(e: &StoreError) -> bool {
+    matches!(
+        e,
+        StoreError::Rusqlite(rusqlite::Error::SqliteFailure(err, _))
+            if matches!(
+                err.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
+}
+
+fn retry_busy<T>(mut op: impl FnMut() -> Result<T, StoreError>) -> Result<T, StoreError> {
+    let mut delay_ms = 25u64;
+    for attempt in 0..8 {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(e) if attempt < 7 && is_busy_store_err(&e) => {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                delay_ms = (delay_ms * 2).min(200);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    op()
+}
+
+struct ImmediateTx<'a> {
+    conn: &'a Connection,
+    committed: bool,
+}
+
+impl<'a> ImmediateTx<'a> {
+    fn begin(conn: &'a Connection) -> Result<Self, StoreError> {
+        retry_busy(|| Ok(conn.execute_batch("BEGIN IMMEDIATE;")?))?;
+        Ok(Self {
+            conn,
+            committed: false,
+        })
+    }
+
+    fn commit(mut self) -> Result<(), StoreError> {
+        retry_busy(|| Ok(self.conn.execute_batch("COMMIT;")?))?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl std::ops::Deref for ImmediateTx<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.conn
+    }
+}
+
+impl Drop for ImmediateTx<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.conn.execute_batch("ROLLBACK;");
+        }
+    }
+}
+
 /// RFC 5322 address as stored in the `*_json` columns.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Addr {
@@ -38,7 +100,9 @@ pub struct NewMessage {
     pub flags: Vec<String>,
     pub list_unsubscribe: Option<String>,
     pub list_unsub_post: Option<String>,
+    pub headers_json: Option<String>,
     pub thrid: Option<String>,
+    pub x_gm_msgid: Option<String>,
     /// Classification verdict (D-013); `None` leaves the row unclassified.
     pub importance: Option<String>,
     pub importance_reasons: Vec<String>,
@@ -129,6 +193,116 @@ pub fn set_account_sync_state(
     Ok(())
 }
 
+pub fn set_account_error_kind(
+    conn: &Connection,
+    account_id: i64,
+    kind: Option<&str>,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE accounts SET last_error_kind = ?2, updated_at = ?3 WHERE id = ?1",
+        params![account_id, kind, now_ms()],
+    )?;
+    Ok(())
+}
+
+pub fn set_account_enabled(
+    conn: &Connection,
+    account_id: i64,
+    enabled: bool,
+) -> Result<(), StoreError> {
+    let n = conn.execute(
+        "UPDATE accounts SET enabled = ?2, updated_at = ?3 WHERE id = ?1",
+        params![account_id, enabled as i64, now_ms()],
+    )?;
+    if n == 0 {
+        return Err(StoreError::NotFound);
+    }
+    Ok(())
+}
+
+pub fn set_account_appearance(
+    conn: &Connection,
+    account_id: i64,
+    display_name: Option<&str>,
+    color: Option<&str>,
+    initials: Option<&str>,
+) -> Result<(), StoreError> {
+    let n = conn.execute(
+        "UPDATE accounts SET display_name = ?2, color = ?3, initials = ?4, updated_at = ?5
+         WHERE id = ?1",
+        params![account_id, display_name, color, initials, now_ms()],
+    )?;
+    if n == 0 {
+        return Err(StoreError::NotFound);
+    }
+    Ok(())
+}
+
+pub fn set_account_notify_mode(
+    conn: &Connection,
+    account_id: i64,
+    mode: &str,
+) -> Result<(), StoreError> {
+    let n = conn.execute(
+        "UPDATE accounts SET notify_mode = ?2, updated_at = ?3 WHERE id = ?1",
+        params![account_id, mode, now_ms()],
+    )?;
+    if n == 0 {
+        return Err(StoreError::NotFound);
+    }
+    Ok(())
+}
+
+pub fn set_account_signature(
+    conn: &Connection,
+    account_id: i64,
+    signature: Option<&str>,
+) -> Result<(), StoreError> {
+    let clean = signature
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let n = conn.execute(
+        "UPDATE accounts SET signature = ?2, updated_at = ?3 WHERE id = ?1",
+        params![account_id, clean, now_ms()],
+    )?;
+    if n == 0 {
+        return Err(StoreError::NotFound);
+    }
+    Ok(())
+}
+
+/// Removes an account (CASCADE drops folders/messages/threads/drafts/calendar_events)
+/// and returns its `credential_ref` so the caller can purge Credential Manager.
+pub fn remove_account(conn: &Connection, account_id: i64) -> Result<Option<String>, StoreError> {
+    let cred: Option<String> = conn
+        .query_row(
+            "SELECT credential_ref FROM accounts WHERE id = ?1",
+            params![account_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(cred) = cred else {
+        return Err(StoreError::NotFound);
+    };
+    conn.execute("DELETE FROM accounts WHERE id = ?1", params![account_id])?;
+    Ok((!cred.is_empty()).then_some(cred))
+}
+
+pub fn set_folder_server_counts(
+    conn: &Connection,
+    folder_id: i64,
+    server_unseen: u32,
+    server_messages: u32,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE folders SET server_unseen = ?2, server_messages = ?3, updated_at = ?4
+         WHERE id = ?1",
+        params![folder_id, server_unseen, server_messages, now_ms()],
+    )?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------- threading
 
 /// Header fields JWZ needs, for every message of the account.
@@ -137,17 +311,37 @@ pub fn thread_inputs(
     account_id: i64,
 ) -> Result<Vec<crate::mail::thread::ThreadInput>, StoreError> {
     let mut stmt = conn.prepare_cached(
-        "SELECT id, message_id, in_reply_to, references_raw, subject
+        "SELECT id, message_id, in_reply_to, references_raw, subject,
+                from_json, to_json, cc_json, COALESCE(date_recv, date_sent, 0), thrid
          FROM messages WHERE account_id = ?1",
     )?;
+    let parse_addrs = |raw: Option<String>| -> Vec<String> {
+        let Some(j) = raw else { return Vec::new() };
+        serde_json::from_str::<Vec<Addr>>(&j)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| a.email.trim().to_ascii_lowercase())
+            .filter(|e| !e.is_empty())
+            .collect()
+    };
     let rows = stmt
         .query_map(params![account_id], |r| {
+            let mut participants = parse_addrs(r.get(5)?);
+            participants.extend(parse_addrs(r.get(6)?));
+            participants.extend(parse_addrs(r.get(7)?));
+            participants.sort();
+            participants.dedup();
+            let existing_thrid: Option<String> = r.get(9)?;
+            let gm_thrid = existing_thrid.filter(|t| t.starts_with("gm:"));
             Ok(crate::mail::thread::ThreadInput {
                 id: r.get(0)?,
                 message_id: r.get(1)?,
                 in_reply_to: r.get(2)?,
                 references_raw: r.get(3)?,
                 subject: r.get(4)?,
+                participants,
+                date_ms: r.get(8)?,
+                gm_thrid,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -161,7 +355,7 @@ pub fn apply_threads(
     assignments: &[crate::mail::thread::ThreadAssignment],
 ) -> Result<(), StoreError> {
     let now = now_ms();
-    let tx = conn.unchecked_transaction()?;
+    let tx = ImmediateTx::begin(conn)?;
     {
         let mut upd_thrid =
             tx.prepare_cached("UPDATE messages SET thrid = ?2, updated_at = ?3 WHERE id = ?1")?;
@@ -292,6 +486,61 @@ pub fn add_account(conn: &Connection, acc: &NewAccount<'_>) -> Result<i64, Store
     Ok(conn.last_insert_rowid())
 }
 
+pub fn set_account_transport_options(
+    conn: &Connection,
+    account_id: i64,
+    imap_tls: Option<&str>,
+    smtp_username: Option<&str>,
+) -> Result<(), StoreError> {
+    let now = now_ms();
+    conn.execute(
+        "UPDATE accounts
+         SET imap_tls = ?1, smtp_username = ?2, updated_at = ?3
+         WHERE id = ?4",
+        params![imap_tls, smtp_username, now, account_id],
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn update_account_endpoints(
+    conn: &Connection,
+    account_id: i64,
+    imap_host: Option<&str>,
+    imap_port: Option<u16>,
+    imap_tls: Option<&str>,
+    smtp_host: Option<&str>,
+    smtp_port: Option<u16>,
+    smtp_username: Option<&str>,
+) -> Result<(), StoreError> {
+    let n = conn.execute(
+        "UPDATE accounts
+         SET imap_host = ?2,
+             imap_port = ?3,
+             imap_tls = ?4,
+             smtp_host = ?5,
+             smtp_port = ?6,
+             smtp_username = ?7,
+             last_error_kind = NULL,
+             updated_at = ?8
+         WHERE id = ?1",
+        params![
+            account_id,
+            imap_host,
+            imap_port,
+            imap_tls,
+            smtp_host,
+            smtp_port,
+            smtp_username,
+            now_ms(),
+        ],
+    )?;
+    if n == 0 {
+        return Err(StoreError::NotFound);
+    }
+    Ok(())
+}
+
 // ----------------------------------------------------------------- folders
 
 pub struct FolderUpsert {
@@ -383,14 +632,14 @@ pub fn insert_messages(
 ) -> Result<usize, StoreError> {
     let now = now_ms();
     let mut inserted = 0usize;
-    let tx = conn.unchecked_transaction()?;
+    let tx = ImmediateTx::begin(conn)?;
     {
         let mut stmt = tx.prepare_cached(
             "INSERT INTO messages(account_id, folder_id, uid, message_id, in_reply_to,
                   references_raw, subject, from_json, to_json, cc_json, date_sent, date_recv,
-                  size, flags, list_unsubscribe, list_unsub_post, thrid, unread,
+                  size, flags, list_unsubscribe, list_unsub_post, headers_json, thrid, x_gm_msgid, unread,
                   importance, importance_reasons_json, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?21)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?23)
              ON CONFLICT(account_id, folder_id, uid) DO UPDATE SET
                message_id = excluded.message_id,
                in_reply_to = excluded.in_reply_to,
@@ -405,7 +654,9 @@ pub fn insert_messages(
                flags = excluded.flags,
                list_unsubscribe = excluded.list_unsubscribe,
                list_unsub_post = excluded.list_unsub_post,
+               headers_json = COALESCE(excluded.headers_json, messages.headers_json),
                thrid = excluded.thrid,
+               x_gm_msgid = COALESCE(excluded.x_gm_msgid, messages.x_gm_msgid),
                unread = excluded.unread,
                importance = COALESCE(excluded.importance, messages.importance),
                importance_reasons_json = COALESCE(excluded.importance_reasons_json, messages.importance_reasons_json),
@@ -442,7 +693,9 @@ pub fn insert_messages(
                 flags,
                 m.list_unsubscribe,
                 m.list_unsub_post,
+                m.headers_json,
                 m.thrid,
+                m.x_gm_msgid,
                 m.unread() as i64,
                 m.importance,
                 reasons,
@@ -547,6 +800,40 @@ pub fn set_body(
     Ok(())
 }
 
+/// Replaces the cached `cid:` inline parts of one message (C-2).
+pub fn set_inline_parts(
+    conn: &Connection,
+    message_id: i64,
+    parts: &[crate::mail::transport::InlinePart],
+) -> Result<(), StoreError> {
+    conn.execute(
+        "DELETE FROM inline_parts WHERE message_id = ?1",
+        params![message_id],
+    )?;
+    for p in parts {
+        conn.execute(
+            "INSERT OR REPLACE INTO inline_parts(message_id, cid, mime, data) VALUES (?1, ?2, ?3, ?4)",
+            params![message_id, p.cid, p.mime, p.data],
+        )?;
+    }
+    Ok(())
+}
+
+/// `cid → (mime, bytes)` for the renderer.
+pub fn inline_parts(
+    conn: &Connection,
+    message_id: i64,
+) -> Result<std::collections::HashMap<String, (String, Vec<u8>)>, StoreError> {
+    let mut stmt =
+        conn.prepare_cached("SELECT cid, mime, data FROM inline_parts WHERE message_id = ?1")?;
+    let rows = stmt
+        .query_map(params![message_id], |r| {
+            Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?)))
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(rows)
+}
+
 pub fn message_id_by_uid(
     conn: &Connection,
     folder_id: i64,
@@ -617,17 +904,19 @@ pub fn note_received(conn: &Connection, account_id: i64, from: &[Addr]) -> Resul
 /// counter lives next to `note_received`).
 pub fn note_sent(conn: &Connection, to: &[Addr]) -> Result<(), StoreError> {
     let now = now_ms();
-    for addr in to {
-        conn.execute(
-            "INSERT INTO contacts(email, sent_to, last_seen, created_at, updated_at)
-             VALUES (?1, 1, ?2, ?2, ?2)
-             ON CONFLICT(email) DO UPDATE SET
-               sent_to = sent_to + 1, last_seen = excluded.last_seen,
-               updated_at = excluded.updated_at",
-            params![addr.email, now],
-        )?;
-    }
-    Ok(())
+    retry_busy(|| {
+        for addr in to {
+            conn.execute(
+                "INSERT INTO contacts(email, sent_to, last_seen, created_at, updated_at)
+                 VALUES (?1, 1, ?2, ?2, ?2)
+                 ON CONFLICT(email) DO UPDATE SET
+                   sent_to = sent_to + 1, last_seen = excluded.last_seen,
+                   updated_at = excluded.updated_at",
+                params![addr.email, now],
+            )?;
+        }
+        Ok(())
+    })
 }
 
 // ---------------------------------------------------------------- settings
@@ -733,28 +1022,53 @@ pub struct NewDraft<'a> {
     pub in_reply_to: Option<&'a str>,
 }
 
-pub fn add_draft(conn: &Connection, d: &NewDraft<'_>) -> Result<i64, StoreError> {
-    let now = now_ms();
-    conn.execute(
-        "INSERT INTO drafts(account_id, thread_id, to_json, cc_json, subject, body_text,
-                            in_reply_to, status, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'draft', ?8, ?8)",
-        params![
-            d.account_id,
-            d.thread_id,
-            serde_json::to_string(d.to)?,
-            serde_json::to_string(d.cc)?,
-            d.subject,
-            d.body_text,
-            d.in_reply_to,
-            now
-        ],
-    )?;
-    Ok(conn.last_insert_rowid())
+fn draft_conflict_or_not_found(conn: &Connection, draft_id: i64) -> StoreError {
+    let status: Option<String> = conn
+        .query_row(
+            "SELECT status FROM drafts WHERE id = ?1",
+            params![draft_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    match status.as_deref() {
+        Some("sending") => StoreError::Conflict("Draft is currently sending — please wait".into()),
+        Some("queued") => StoreError::Conflict(
+            "Draft is queued for sending — click Undo before editing it".into(),
+        ),
+        Some(other) => StoreError::Conflict(format!("Draft cannot be modified while {other}")),
+        None => StoreError::NotFound,
+    }
 }
 
-/// Updates a draft's editable fields (autosave); only `draft` rows accept
-/// edits — a queued/sending/failed row is out of the user's hands.
+pub fn add_draft(conn: &Connection, d: &NewDraft<'_>) -> Result<i64, StoreError> {
+    let now = now_ms();
+    let to_s = serde_json::to_string(d.to)?;
+    let cc_s = serde_json::to_string(d.cc)?;
+    retry_busy(|| {
+        conn.execute(
+            "INSERT INTO drafts(account_id, thread_id, to_json, cc_json, subject, body_text,
+                                in_reply_to, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'draft', ?8, ?8)",
+            params![
+                d.account_id,
+                d.thread_id,
+                to_s,
+                cc_s,
+                d.subject,
+                d.body_text,
+                d.in_reply_to,
+                now
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    })
+}
+
+/// Updates a draft's editable fields (autosave). Editable rows are `'draft'` and
+/// `'failed'` (re-editing or retrying a failed send resets status back to `'draft'`).
+/// Queued or in-flight `'sending'` rows return `StoreError::Conflict`.
 pub fn update_draft(
     conn: &Connection,
     draft_id: i64,
@@ -763,23 +1077,21 @@ pub fn update_draft(
     subject: &str,
     body_text: &str,
 ) -> Result<(), StoreError> {
-    let n = conn.execute(
-        "UPDATE drafts SET to_json = ?2, cc_json = ?3, subject = ?4, body_text = ?5,
-                updated_at = ?6
-         WHERE id = ?1 AND status = 'draft'",
-        params![
-            draft_id,
-            serde_json::to_string(to)?,
-            serde_json::to_string(cc)?,
-            subject,
-            body_text,
-            now_ms()
-        ],
-    )?;
-    if n == 0 {
-        return Err(StoreError::NotFound);
-    }
-    Ok(())
+    let to_s = serde_json::to_string(to)?;
+    let cc_s = serde_json::to_string(cc)?;
+    retry_busy(|| {
+        let n = conn.execute(
+            "UPDATE drafts
+             SET to_json = ?2, cc_json = ?3, subject = ?4, body_text = ?5,
+                 status = 'draft', error = NULL, send_after = NULL, updated_at = ?6
+             WHERE id = ?1 AND status IN ('draft', 'failed')",
+            params![draft_id, to_s, cc_s, subject, body_text, now_ms()],
+        )?;
+        if n == 0 {
+            return Err(draft_conflict_or_not_found(conn, draft_id));
+        }
+        Ok(())
+    })
 }
 
 /// Moves a draft into (or back from) a lifecycle state: queued (send
@@ -790,19 +1102,129 @@ pub fn set_draft_status(
     status: &str,
     error: Option<&str>,
 ) -> Result<(), StoreError> {
-    let n = conn.execute(
-        "UPDATE drafts SET status = ?2, error = ?3, updated_at = ?4 WHERE id = ?1",
-        params![draft_id, status, error, now_ms()],
-    )?;
-    if n == 0 {
-        return Err(StoreError::NotFound);
-    }
-    Ok(())
+    retry_busy(|| {
+        let n = conn.execute(
+            "UPDATE drafts SET status = ?2, error = ?3, updated_at = ?4 WHERE id = ?1",
+            params![draft_id, status, error, now_ms()],
+        )?;
+        if n == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    })
 }
 
 pub fn delete_draft(conn: &Connection, draft_id: i64) -> Result<(), StoreError> {
-    conn.execute("DELETE FROM drafts WHERE id = ?1", params![draft_id])?;
-    Ok(())
+    retry_busy(|| {
+        conn.execute("DELETE FROM drafts WHERE id = ?1", params![draft_id])?;
+        Ok(())
+    })
+}
+
+/// Atomically marks an editable/queued draft as queued for immediate SMTP dispatch,
+/// refusing to re-queue a draft that is already `'sending'`.
+pub fn queue_draft_for_immediate_send(conn: &Connection, draft_id: i64) -> Result<(), StoreError> {
+    retry_busy(|| {
+        let n = conn.execute(
+            "UPDATE drafts SET status = 'queued', send_after = NULL, error = NULL, updated_at = ?2
+             WHERE id = ?1 AND status IN ('draft','failed','queued')",
+            params![draft_id, now_ms()],
+        )?;
+        if n == 0 {
+            return Err(draft_conflict_or_not_found(conn, draft_id));
+        }
+        Ok(())
+    })
+}
+
+/// Schedules a draft for delayed Undo Send (`send_after_ms` epoch ms).
+pub fn queue_draft_send(
+    conn: &Connection,
+    draft_id: i64,
+    send_after_ms: i64,
+) -> Result<(), StoreError> {
+    retry_busy(|| {
+        let n = conn.execute(
+            "UPDATE drafts SET status = 'queued', send_after = ?2, error = NULL, updated_at = ?3
+             WHERE id = ?1 AND status IN ('draft','failed','queued')",
+            params![draft_id, send_after_ms, now_ms()],
+        )?;
+        if n == 0 {
+            return Err(draft_conflict_or_not_found(conn, draft_id));
+        }
+        Ok(())
+    })
+}
+
+/// Reverts a queued draft back into editable `'draft'` state if not yet claimed
+/// by the background sender. Returns `true` when successfully canceled.
+pub fn cancel_draft_send(conn: &Connection, draft_id: i64) -> Result<bool, StoreError> {
+    retry_busy(|| {
+        let n = conn.execute(
+            "UPDATE drafts SET status = 'draft', send_after = NULL, updated_at = ?2
+             WHERE id = ?1 AND status = 'queued'",
+            params![draft_id, now_ms()],
+        )?;
+        Ok(n > 0)
+    })
+}
+
+/// Atomically claims queued drafts whose `send_after <= now_ms` (moving status
+/// from `'queued'` -> `'sending'`) so a draft can never send twice even across
+/// relaunches or manual flush (G-1).
+pub fn claim_due_sends(conn: &Connection, now: i64) -> Result<Vec<i64>, StoreError> {
+    retry_busy(|| {
+        let candidates: Vec<i64> = {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id FROM drafts
+                 WHERE status = 'queued' AND (send_after IS NULL OR send_after <= ?1)
+                 ORDER BY COALESCE(send_after, updated_at) ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![now], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        let mut claimed = Vec::new();
+        for id in candidates {
+            let updated = conn.execute(
+                "UPDATE drafts SET status = 'sending', updated_at = ?2
+                 WHERE id = ?1 AND status = 'queued'",
+                params![id, now],
+            )?;
+            if updated > 0 {
+                claimed.push(id);
+            }
+        }
+        Ok(claimed)
+    })
+}
+
+pub fn set_draft_account(
+    conn: &Connection,
+    draft_id: i64,
+    account_id: i64,
+) -> Result<(), StoreError> {
+    retry_busy(|| {
+        let n = conn.execute(
+            "UPDATE drafts SET account_id = ?2, updated_at = ?3
+             WHERE id = ?1 AND status IN ('draft', 'failed')",
+            params![draft_id, account_id, now_ms()],
+        )?;
+        if n == 0 {
+            return Err(draft_conflict_or_not_found(conn, draft_id));
+        }
+        Ok(())
+    })
+}
+
+pub fn pending_queued_count(conn: &Connection) -> i64 {
+    conn.query_row(
+        "SELECT COUNT(*) FROM drafts WHERE status IN ('queued','sending')",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap_or(0)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -819,6 +1241,7 @@ pub struct DraftRow {
     pub status: String,
     pub error: Option<String>,
     pub updated_at: i64,
+    pub send_after: Option<i64>,
 }
 
 /// Outbox + drafts, newest-touched first. `only_pending` limits to the
@@ -826,12 +1249,12 @@ pub struct DraftRow {
 pub fn list_drafts(conn: &Connection, only_pending: bool) -> Result<Vec<DraftRow>, StoreError> {
     let sql = if only_pending {
         "SELECT id, account_id, thread_id, to_json, cc_json, subject, body_text, in_reply_to,
-                status, error, updated_at
+                status, error, updated_at, send_after
          FROM drafts WHERE status IN ('queued','sending','failed')
          ORDER BY updated_at DESC"
     } else {
         "SELECT id, account_id, thread_id, to_json, cc_json, subject, body_text, in_reply_to,
-                status, error, updated_at
+                status, error, updated_at, send_after
          FROM drafts ORDER BY updated_at DESC LIMIT 200"
     };
     let mut stmt = conn.prepare_cached(sql)?;
@@ -855,6 +1278,7 @@ pub fn list_drafts(conn: &Connection, only_pending: bool) -> Result<Vec<DraftRow
                 status: r.get(8)?,
                 error: r.get(9)?,
                 updated_at: r.get(10)?,
+                send_after: r.get(11)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -898,4 +1322,444 @@ pub fn audit_tail(conn: &Connection, limit: i64) -> Result<Vec<AuditRow>, StoreE
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+// -------------------------------------------------- templates (D2)
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TemplateRow {
+    pub id: i64,
+    pub account_id: Option<i64>,
+    pub name: String,
+    pub subject: String,
+    pub body_text: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+pub fn list_templates(
+    conn: &Connection,
+    account_id: Option<i64>,
+) -> Result<Vec<TemplateRow>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, account_id, name, subject, body_text, created_at, updated_at
+         FROM templates
+         WHERE (?1 IS NULL OR account_id IS NULL OR account_id = ?1)
+         ORDER BY name COLLATE NOCASE ASC, id ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![account_id], |r| {
+            Ok(TemplateRow {
+                id: r.get(0)?,
+                account_id: r.get(1)?,
+                name: r.get(2)?,
+                subject: r.get(3)?,
+                body_text: r.get(4)?,
+                created_at: r.get(5)?,
+                updated_at: r.get(6)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn upsert_template(
+    conn: &Connection,
+    id: Option<i64>,
+    account_id: Option<i64>,
+    name: &str,
+    subject: &str,
+    body_text: &str,
+) -> Result<i64, StoreError> {
+    let now = now_ms();
+    let clean_name = name.trim();
+    if clean_name.is_empty() {
+        return Err(StoreError::NotFound);
+    }
+    if let Some(tid) = id {
+        let n = conn.execute(
+            "UPDATE templates
+             SET account_id = ?2, name = ?3, subject = ?4, body_text = ?5, updated_at = ?6
+             WHERE id = ?1",
+            params![tid, account_id, clean_name, subject, body_text, now],
+        )?;
+        if n == 0 {
+            return Err(StoreError::NotFound);
+        }
+        return Ok(tid);
+    }
+    conn.execute(
+        "INSERT INTO templates(account_id, name, subject, body_text, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+        params![account_id, clean_name, subject, body_text, now],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+pub fn delete_template(conn: &Connection, id: i64) -> Result<(), StoreError> {
+    conn.execute("DELETE FROM templates WHERE id = ?1", params![id])?;
+    Ok(())
+}
+
+// -------------------------------------------------- rules (D4)
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RuleRow {
+    pub id: i64,
+    pub account_id: Option<i64>,
+    pub name: String,
+    pub enabled: bool,
+    pub match_json: String,
+    pub action_json: String,
+    pub position: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+pub fn list_rules(conn: &Connection, account_id: Option<i64>) -> Result<Vec<RuleRow>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, account_id, name, enabled, match_json, action_json, position, created_at, updated_at
+         FROM rules
+         WHERE (?1 IS NULL OR account_id IS NULL OR account_id = ?1)
+         ORDER BY position ASC, id ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![account_id], |r| {
+            Ok(RuleRow {
+                id: r.get(0)?,
+                account_id: r.get(1)?,
+                name: r.get(2)?,
+                enabled: r.get::<_, i64>(3)? != 0,
+                match_json: r.get(4)?,
+                action_json: r.get(5)?,
+                position: r.get(6)?,
+                created_at: r.get(7)?,
+                updated_at: r.get(8)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn upsert_rule(
+    conn: &Connection,
+    id: Option<i64>,
+    account_id: Option<i64>,
+    name: &str,
+    enabled: bool,
+    match_json: &str,
+    action_json: &str,
+    position: i64,
+) -> Result<i64, StoreError> {
+    let now = now_ms();
+    let clean_name = name.trim();
+    if let Some(rid) = id {
+        let n = conn.execute(
+            "UPDATE rules
+             SET account_id = ?2, name = ?3, enabled = ?4, match_json = ?5,
+                 action_json = ?6, position = ?7, updated_at = ?8
+             WHERE id = ?1",
+            params![
+                rid,
+                account_id,
+                clean_name,
+                enabled as i64,
+                match_json,
+                action_json,
+                position,
+                now
+            ],
+        )?;
+        if n == 0 {
+            return Err(StoreError::NotFound);
+        }
+        return Ok(rid);
+    }
+    conn.execute(
+        "INSERT INTO rules(account_id, name, enabled, match_json, action_json, position, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+        params![
+            account_id,
+            clean_name,
+            enabled as i64,
+            match_json,
+            action_json,
+            position,
+            now
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+pub fn delete_rule(conn: &Connection, id: i64) -> Result<(), StoreError> {
+    conn.execute("DELETE FROM rules WHERE id = ?1", params![id])?;
+    Ok(())
+}
+
+// -------------------------------------------------- block & screener (D5)
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SenderPolicyRow {
+    pub account_id: i64,
+    pub sender_email: String,
+    pub received: i64,
+    pub blocked: bool,
+    /// `0` = unscreened / first-time, `1` = approved, `-1` = screened out.
+    pub screened: i64,
+    pub updated_at: i64,
+}
+
+pub fn block_sender(conn: &Connection, account_id: i64, email: &str) -> Result<(), StoreError> {
+    let now = now_ms();
+    let norm = email.trim().to_ascii_lowercase();
+    conn.execute(
+        "INSERT INTO sender_stats(account_id, sender_email, blocked, screened, created_at, updated_at)
+         VALUES (?1, ?2, 1, -1, ?3, ?3)
+         ON CONFLICT(account_id, sender_email) DO UPDATE SET
+           blocked = 1,
+           screened = -1,
+           updated_at = excluded.updated_at",
+        params![account_id, norm, now],
+    )?;
+    Ok(())
+}
+
+pub fn unblock_sender(conn: &Connection, account_id: i64, email: &str) -> Result<(), StoreError> {
+    let now = now_ms();
+    let norm = email.trim().to_ascii_lowercase();
+    conn.execute(
+        "UPDATE sender_stats SET blocked = 0, screened = CASE WHEN screened = -1 THEN 0 ELSE screened END, updated_at = ?3
+         WHERE account_id = ?1 AND sender_email = ?2",
+        params![account_id, norm, now],
+    )?;
+    Ok(())
+}
+
+pub fn screen_sender(
+    conn: &Connection,
+    account_id: i64,
+    email: &str,
+    decision: i64,
+) -> Result<(), StoreError> {
+    let now = now_ms();
+    let norm = email.trim().to_ascii_lowercase();
+    let blocked = if decision < 0 { 1 } else { 0 };
+    conn.execute(
+        "INSERT INTO sender_stats(account_id, sender_email, blocked, screened, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+         ON CONFLICT(account_id, sender_email) DO UPDATE SET
+           blocked = excluded.blocked,
+           screened = excluded.screened,
+           updated_at = excluded.updated_at",
+        params![account_id, norm, blocked, decision, now],
+    )?;
+    Ok(())
+}
+
+pub fn is_sender_blocked(
+    conn: &Connection,
+    account_id: i64,
+    email: &str,
+) -> Result<bool, StoreError> {
+    let norm = email.trim().to_ascii_lowercase();
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT blocked FROM sender_stats WHERE account_id = ?1 AND sender_email = ?2",
+            params![account_id, norm],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found.unwrap_or(0) != 0)
+}
+
+pub fn list_blocked_senders(
+    conn: &Connection,
+    account_id: Option<i64>,
+) -> Result<Vec<SenderPolicyRow>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT account_id, sender_email, received, blocked, screened, updated_at
+         FROM sender_stats
+         WHERE blocked = 1 AND (?1 IS NULL OR account_id = ?1)
+         ORDER BY updated_at DESC",
+    )?;
+    let rows = stmt
+        .query_map(params![account_id], |r| {
+            Ok(SenderPolicyRow {
+                account_id: r.get(0)?,
+                sender_email: r.get(1)?,
+                received: r.get(2)?,
+                blocked: r.get::<_, i64>(3)? != 0,
+                screened: r.get(4)?,
+                updated_at: r.get(5)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn list_screener_senders(
+    conn: &Connection,
+    account_id: Option<i64>,
+) -> Result<Vec<SenderPolicyRow>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT account_id, sender_email, received, blocked, screened, updated_at
+         FROM sender_stats
+         WHERE screened = 0 AND blocked = 0 AND received > 0
+           AND (?1 IS NULL OR account_id = ?1)
+         ORDER BY updated_at DESC
+         LIMIT 100",
+    )?;
+    let rows = stmt
+        .query_map(params![account_id], |r| {
+            Ok(SenderPolicyRow {
+                account_id: r.get(0)?,
+                sender_email: r.get(1)?,
+                received: r.get(2)?,
+                blocked: r.get::<_, i64>(3)? != 0,
+                screened: r.get(4)?,
+                updated_at: r.get(5)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+// -------------------------------------------------- snooze (Phase G)
+
+pub fn set_snooze(
+    conn: &Connection,
+    thrid: &str,
+    snoozed_until_ms: i64,
+    return_on_reply: bool,
+) -> Result<(), StoreError> {
+    let accounts: Vec<i64> = {
+        let mut stmt = conn.prepare("SELECT DISTINCT account_id FROM messages WHERE thrid = ?1")?;
+        let rows = stmt
+            .query_map(params![thrid], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        rows
+    };
+    let now = now_ms();
+    for acc in accounts {
+        conn.execute(
+            "INSERT INTO thread_state(account_id, thrid, snoozed_until, resurfaced_at, snooze_return_on_reply, updated_at)
+             VALUES (?1, ?2, ?3, NULL, ?4, ?5)
+             ON CONFLICT(account_id, thrid) DO UPDATE SET
+               snoozed_until = excluded.snoozed_until,
+               resurfaced_at = NULL,
+               snooze_return_on_reply = excluded.snooze_return_on_reply,
+               updated_at = excluded.updated_at",
+            params![acc, thrid, snoozed_until_ms, return_on_reply as i64, now],
+        )?;
+    }
+    Ok(())
+}
+
+pub fn unsnooze_thread(conn: &Connection, thrid: &str) -> Result<(), StoreError> {
+    let now = now_ms();
+    conn.execute(
+        "UPDATE thread_state
+         SET snoozed_until = NULL, resurfaced_at = NULL, updated_at = ?2
+         WHERE thrid = ?1",
+        params![thrid, now],
+    )?;
+    Ok(())
+}
+
+pub fn dismiss_snooze_chip(conn: &Connection, thrid: &str) -> Result<(), StoreError> {
+    let now = now_ms();
+    conn.execute(
+        "UPDATE thread_state
+         SET resurfaced_at = NULL, updated_at = ?2
+         WHERE thrid = ?1 AND resurfaced_at IS NOT NULL",
+        params![thrid, now],
+    )?;
+    Ok(())
+}
+
+/// Claims all due snoozes (`snoozed_until <= now_ms`), marks their inbox
+/// messages unread, sets `resurfaced_at = now_ms`, and returns
+/// `(account_id, thrid, subject)`.
+pub fn claim_due_snoozes(
+    conn: &Connection,
+    now: i64,
+) -> Result<Vec<(i64, String, String)>, StoreError> {
+    let due: Vec<(i64, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT account_id, thrid FROM thread_state
+             WHERE snoozed_until IS NOT NULL AND snoozed_until <= ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![now], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        rows
+    };
+    if due.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(due.len());
+    for (account_id, thrid) in due {
+        let changed = conn.execute(
+            "UPDATE thread_state
+             SET snoozed_until = NULL, resurfaced_at = ?3, updated_at = ?3
+             WHERE account_id = ?1 AND thrid = ?2
+               AND snoozed_until IS NOT NULL AND snoozed_until <= ?3",
+            params![account_id, thrid, now],
+        )?;
+        if changed == 0 {
+            continue;
+        }
+        conn.execute(
+            "UPDATE messages SET unread = 1, updated_at = ?3
+             WHERE account_id = ?1 AND thrid = ?2",
+            params![account_id, thrid, now],
+        )?;
+        let subject: String = conn
+            .query_row(
+                "SELECT COALESCE(subject, '') FROM messages
+                 WHERE account_id = ?1 AND thrid = ?2
+                 ORDER BY COALESCE(date_recv, date_sent, 0) DESC LIMIT 1",
+                params![account_id, thrid],
+                |r| r.get(0),
+            )
+            .unwrap_or_default();
+        out.push((account_id, thrid, subject));
+    }
+    Ok(out)
+}
+
+/// Wakes snoozed threads early when a new incoming message lands in them and
+/// `snooze_return_on_reply = 1`.
+pub fn clear_snooze_on_reply_for_messages(
+    conn: &Connection,
+    account_id: i64,
+    message_ids: &[i64],
+) -> Result<usize, StoreError> {
+    if message_ids.is_empty() {
+        return Ok(0);
+    }
+    let now = now_ms();
+    let mut woken = 0usize;
+    for &msg_id in message_ids {
+        let thrid: Option<String> = conn
+            .query_row(
+                "SELECT thrid FROM messages WHERE id = ?1 AND account_id = ?2",
+                params![msg_id, account_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        if let Some(thrid) = thrid {
+            let n = conn.execute(
+                "UPDATE thread_state
+                 SET snoozed_until = NULL, resurfaced_at = ?3, updated_at = ?3
+                 WHERE account_id = ?1 AND thrid = ?2
+                   AND snoozed_until IS NOT NULL AND snooze_return_on_reply = 1",
+                params![account_id, thrid, now],
+            )?;
+            woken += n;
+        }
+    }
+    Ok(woken)
 }

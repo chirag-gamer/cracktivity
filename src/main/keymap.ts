@@ -13,6 +13,12 @@ export type KeyAction =
   | "toggleStar"
   | "compose"
   | "reply"
+  | "replyAll"
+  | "forward"
+  | "deleteThread"
+  | "muteThread"
+  | "markSpam"
+  | "snooze"
   | "focusSearch";
 
 const KEYMAP_LOCAL_KEY = "cracktivity.keymap";
@@ -38,6 +44,19 @@ export function keyActionFor(scheme: KeymapScheme, key: string): KeyAction | und
       return "compose";
     case "r":
       return "reply";
+    case "a":
+      return "replyAll";
+    case "f":
+      return "forward";
+    case "#":
+    case "Delete":
+      return "deleteThread";
+    case "m":
+      return "muteThread";
+    case "!":
+      return "markSpam";
+    case "h":
+      return "snooze";
     case "/":
       return "focusSearch";
     default:
@@ -51,11 +70,15 @@ export function shortcutRows(scheme: KeymapScheme): [string, string][] {
     ["j / k", "Move down / up"],
     ["Enter", "Open thread"],
     [scheme === "gmail" ? "e / y" : "e", "Archive"],
+    ["#", "Move to Trash"],
     ["u", "Toggle unread"],
     ["s", "Toggle star"],
+    ["h", "Snooze thread"],
+    ["m", "Mute thread"],
+    ["!", "Report spam"],
     ["/", "Search"],
     ["c", "Compose"],
-    ["r", "Reply"],
+    ["r / a / f", "Reply / Reply all / Forward"],
   ];
 }
 

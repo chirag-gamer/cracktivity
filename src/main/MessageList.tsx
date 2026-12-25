@@ -3,21 +3,23 @@
  * @tanstack/react-virtual drives absolute-positioned rows inside one
  * scroller; lightweight design-system markup keeps scroll frames under 2ms.
  */
-import { useEffect, useRef } from "react";
+import { memo, useEffect, useRef } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
-  Archive,
-  Inbox,
-  Keyboard,
-  Mail,
-  Plus,
-  RefreshCw,
-  Star,
-} from "lucide-react";
+  IconAdd,
+  IconArchive,
+  IconClock,
+  IconInbox,
+  IconKeyboard,
+  IconMail,
+  IconStar,
+  IconSync,
+} from "../shared/icons";
 import { S } from "../shared/strings";
 import { Avatar, UiButton } from "../shared/ui";
 import { relativeTime, senderName } from "../shared/format";
-import type { ThreadRow } from "../shared/types";
+import { formatParsedTime } from "../shared/timeParse";
+import type { FolderRole, ThreadRow } from "../shared/types";
 
 export const ROW_HEIGHT = 76;
 
@@ -28,25 +30,39 @@ export interface MessageListProps {
   loading: boolean;
   hasAccounts?: boolean;
   onAddAccount?: () => void;
+  onSeedTempPreview?: () => void;
   onSyncNow?: () => void;
   onShowAll?: () => void;
   onOpenShortcuts?: () => void;
   onArchiveThread?: (thrid: string) => void;
   onToggleStarThread?: (thrid: string, nextStarred: boolean) => void;
+  onSnoozeThread?: (thrid: string) => void;
+  onContextMenuThread?: (thrid: string, x: number, y: number) => void;
+  activeFolder?: FolderRole;
+  compact?: boolean;
+  showAvatars?: boolean;
+  previewLines?: number;
 }
 
-export function MessageList({
+export const MessageList = memo(function MessageList({
   threads,
   selectedThrid,
   onSelect,
   loading,
   hasAccounts = true,
   onAddAccount,
+  onSeedTempPreview,
   onSyncNow,
   onShowAll,
   onOpenShortcuts,
   onArchiveThread,
   onToggleStarThread,
+  onSnoozeThread,
+  onContextMenuThread,
+  activeFolder = "inbox",
+  compact = false,
+  showAvatars = true,
+  previewLines = 1,
 }: MessageListProps) {
   const parentRef = useRef<HTMLDivElement>(null);
   const virtualizer = useVirtualizer({
@@ -67,7 +83,7 @@ export function MessageList({
       <div className="pane-list empty" role="status">
         <div className="empty-state-inner">
           <div className="empty-icon-tile is-pulsing">
-            <Mail size={20} />
+            <IconMail size={20} />
           </div>
           <div className="empty-title">{S.loading}</div>
           <div className="empty-subtitle">Reading local mail cache…</div>
@@ -81,7 +97,7 @@ export function MessageList({
       <div className="pane-list empty" role="status">
         <div className="empty-state-inner">
           <div className="empty-icon-tile">
-            {hasAccounts ? <Inbox size={20} /> : <Mail size={20} />}
+            {hasAccounts ? <IconInbox size={20} /> : <IconMail size={20} />}
           </div>
           <div className="empty-title">{S.noMail}</div>
           <div className="empty-subtitle">
@@ -94,15 +110,24 @@ export function MessageList({
               <UiButton
                 variant="primary"
                 size="sm"
-                pill
-                icon={<Plus size={14} />}
+                icon={<IconAdd size={14} />}
                 onClick={onAddAccount}
               >
                 {S.addAccount}
               </UiButton>
             )}
+            {!hasAccounts && onSeedTempPreview && (
+              <UiButton
+                variant="secondary"
+                size="sm"
+                data-testid="load-temp-preview-btn"
+                onClick={onSeedTempPreview}
+              >
+                Load temporary emails
+              </UiButton>
+            )}
             {hasAccounts && onShowAll && (
-              <UiButton variant="secondary" size="sm" pill onClick={onShowAll}>
+              <UiButton variant="secondary" size="sm" onClick={onShowAll}>
                 View all mail
               </UiButton>
             )}
@@ -110,8 +135,7 @@ export function MessageList({
               <UiButton
                 variant="subtle"
                 size="sm"
-                pill
-                icon={<RefreshCw size={13} />}
+                icon={<IconSync size={13} />}
                 onClick={onSyncNow}
               >
                 Sync now
@@ -121,8 +145,7 @@ export function MessageList({
               <UiButton
                 variant="ghost"
                 size="sm"
-                pill
-                icon={<Keyboard size={13} />}
+                icon={<IconKeyboard size={13} />}
                 onClick={onOpenShortcuts}
               >
                 Shortcuts
@@ -176,8 +199,28 @@ export function MessageList({
                 aria-selected={selected}
                 data-testid="thread-row"
                 data-thrid={t.thrid}
-                className={`row${unread ? " unread" : ""}${selected ? " selected" : ""}`}
+                className={`row${unread ? " unread" : ""}${selected ? " selected" : ""}${compact ? " is-compact" : ""}`}
+                draggable
+                onDragStart={(e) => {
+                  e.dataTransfer.effectAllowed = "copyMove";
+                  e.dataTransfer.setData(
+                    "application/x-cracktivity-thrid",
+                    JSON.stringify({
+                      accountId: t.account_id,
+                      folder: activeFolder,
+                      thrid: t.thrid,
+                      subject: t.subject,
+                    }),
+                  );
+                  e.dataTransfer.setData("text/plain", t.subject || "(no subject)");
+                }}
                 onClick={() => onSelect(t.thrid)}
+                onContextMenu={(e) => {
+                  if (!onContextMenuThread) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onContextMenuThread(t.thrid, e.clientX, e.clientY);
+                }}
               >
                 <div className="row-lead-col">
                   <span
@@ -186,12 +229,14 @@ export function MessageList({
                     aria-label={unread ? "Unread" : undefined}
                     aria-hidden={unread ? undefined : "true"}
                   />
-                  <Avatar
-                    name={name}
-                    seed={t.from?.email ?? name}
-                    size="sm"
-                    className="row-avatar-col"
-                  />
+                  {showAvatars && (
+                    <Avatar
+                      name={name}
+                      seed={t.from?.email ?? name}
+                      size="sm"
+                      className="row-avatar-col"
+                    />
+                  )}
                 </div>
 
                 <div className="row-body-col">
@@ -199,6 +244,19 @@ export function MessageList({
                     <span className={`row-sender${unread ? " strong" : ""}`}>
                       {name}
                     </span>
+                    {t.returned_from_snooze && (
+                      <span
+                        className="row-snooze-chip"
+                        data-testid="snoozed-returned-chip"
+                      >
+                        {S.snoozedReturnedChip}
+                      </span>
+                    )}
+                    {activeFolder === "snoozed" && t.snoozed_until && (
+                      <span className="row-snooze-chip">
+                        {formatParsedTime(t.snoozed_until)}
+                      </span>
+                    )}
                     {t.msg_count > 1 && (
                       <span
                         className="row-count-pill"
@@ -210,7 +268,7 @@ export function MessageList({
                     <span className="row-meta-right">
                       {t.starred && (
                         <span className="row-star starred" aria-label="starred">
-                          <Star size={12} fill="currentColor" />
+                          <IconStar size={12} filled />
                         </span>
                       )}
                       <span className="row-time">
@@ -223,20 +281,48 @@ export function MessageList({
                     {t.subject || "(no subject)"}
                   </div>
 
-                  <div className="row-bottom">
-                    <span className="row-snippet">
-                      {t.snippet || "No preview text"}
-                    </span>
-                  </div>
+                  {previewLines > 0 && (
+                    <div className="row-bottom">
+                      <span
+                        className="row-snippet"
+                        style={
+                          previewLines > 1
+                            ? {
+                                WebkitLineClamp: previewLines,
+                                display: "-webkit-box",
+                                WebkitBoxOrient: "vertical",
+                                overflow: "hidden",
+                              }
+                            : undefined
+                        }
+                      >
+                        {t.snippet || "No preview text"}
+                      </span>
+                    </div>
+                  )}
                 </div>
               </div>
 
-              {(onArchiveThread || onToggleStarThread) && (
+              {(onArchiveThread || onToggleStarThread || onSnoozeThread) && (
                 <div
                   className="row-hover-actions"
                   role="group"
                   aria-label={`Quick actions for ${t.subject || name}`}
                 >
+                  {onSnoozeThread && (
+                    <button
+                      type="button"
+                      className="row-quick-btn"
+                      title="Snooze (H)"
+                      aria-label={S.snoozeAction}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onSnoozeThread(t.thrid);
+                      }}
+                    >
+                      <IconClock size={12} />
+                    </button>
+                  )}
                   {onToggleStarThread && (
                     <button
                       type="button"
@@ -248,10 +334,7 @@ export function MessageList({
                         onToggleStarThread(t.thrid, !t.starred);
                       }}
                     >
-                      <Star
-                        size={12}
-                        fill={t.starred ? "currentColor" : "none"}
-                      />
+                      <IconStar size={12} filled={t.starred} />
                     </button>
                   )}
                   {onArchiveThread && (
@@ -265,7 +348,7 @@ export function MessageList({
                         onArchiveThread(t.thrid);
                       }}
                     >
-                      <Archive size={12} />
+                      <IconArchive size={12} />
                     </button>
                   )}
                 </div>
@@ -276,4 +359,4 @@ export function MessageList({
       </div>
     </div>
   );
-}
+});

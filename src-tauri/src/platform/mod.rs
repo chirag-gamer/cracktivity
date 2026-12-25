@@ -4,6 +4,7 @@ pub mod applog;
 pub mod dpapi;
 pub mod keyring;
 pub mod netlog;
+pub mod notify;
 pub mod oauth;
 pub mod providers;
 pub mod shell;

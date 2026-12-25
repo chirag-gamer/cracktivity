@@ -17,6 +17,12 @@ export interface KeyboardActions {
   toggleStar: () => void;
   compose: () => void;
   reply: () => void;
+  replyAll?: () => void;
+  forward?: () => void;
+  deleteThread?: () => void;
+  muteThread?: () => void;
+  markSpam?: () => void;
+  snooze?: () => void;
   focusSearch: () => void;
   toggleOverlay: () => void;
   togglePalette: () => void;
@@ -31,6 +37,13 @@ function isTypingTarget(t: EventTarget | null): boolean {
     t.tagName === "INPUT" ||
     t.tagName === "TEXTAREA" ||
     t.isContentEditable
+  );
+}
+
+function isInteractiveControlTarget(t: EventTarget | null): boolean {
+  if (!(t instanceof Element)) return false;
+  return Boolean(
+    t.closest("button,[role=option],[role=menuitem],[role=dialog],a,select"),
   );
 }
 
@@ -63,7 +76,7 @@ export function useKeyboard(
         a.accountSlot(Number(e.key));
         return;
       }
-      if (typing || ctrl) return;
+      if (typing || ctrl || isInteractiveControlTarget(e.target)) return;
 
       switch (e.key) {
         case "j":
@@ -88,8 +101,11 @@ export function useKeyboard(
           // Scheme-dependent action keys (FR-30 AC: selectable keymap).
           const action = keyActionFor(scheme, e.key);
           if (action) {
-            e.preventDefault();
-            a[action]();
+            const fn = a[action];
+            if (fn) {
+              e.preventDefault();
+              fn();
+            }
           }
           break;
         }

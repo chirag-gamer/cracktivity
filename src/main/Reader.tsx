@@ -5,126 +5,236 @@
  * unique origin, no IPC access, spec §10.2) whose srcDoc was already
  * sanitized in Rust and carries its own CSP meta (spec §8.4).
  */
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import {
-  Archive,
-  Image,
-  Keyboard,
-  Mail,
-  Reply,
-  Search,
-  ShieldCheck,
-  SlidersHorizontal,
-  Sparkles,
-  SquarePen,
-  Star,
-  X,
-} from "lucide-react";
+  IconArchive,
+  IconClock,
+  IconCommand,
+  IconCompose,
+  IconDismiss,
+  IconImage,
+  IconKeyboard,
+  IconMail,
+  IconReply,
+  IconSearch,
+  IconShield,
+  IconSparkle,
+  IconStar,
+} from "../shared/icons";
 import { ipc } from "../shared/ipc";
 import { S } from "../shared/strings";
+import { formatParsedTime } from "../shared/timeParse";
 import { Avatar, BadgePill, Kbd, UiButton } from "../shared/ui";
 import { senderName, relativeTime } from "../shared/format";
-import type { MessageRow, OpenedBody } from "../shared/types";
+import type { AiFailure, MessageRow, OpenedBody } from "../shared/types";
+import { hostOf, linkTextMismatch } from "./mailLinks";
+import { AiFailureBanner } from "./AiFailureBanner";
+import { InviteCard } from "./InviteCard";
+
+/**
+ * The mail iframe's sandbox. `allow-same-origin` WITHOUT `allow-scripts`:
+ * nothing inside the frame can execute, while the parent can measure the
+ * content (single scroll for the whole thread) and intercept link clicks
+ * (MDN <iframe>: only the combination with allow-scripts is dangerous).
+ * Pinned by a test — never add scripts/forms/popups/top-navigation/modals.
+ */
+export const MAIL_FRAME_SANDBOX = "allow-same-origin";
+
+function openLink(href: string) {
+  ipc.openExternalUrl(href).catch(() => {});
+}
 
 function MailFrame({
   body,
-  messageId,
-  onReload,
+  onShowImages,
+  onAlwaysShowImages,
 }: {
   body: OpenedBody;
-  messageId: number;
-  onReload: () => void;
+  onShowImages: () => void;
+  onAlwaysShowImages: () => void;
 }) {
-  if (body.html) {
-    return (
-      <div className="mail-frame-wrap">
-        {(body.blocked_images > 0 || body.tracking_count > 0) && (
-          <div className="badge-row" data-testid="tracking-badge">
-            <span className="badge badge--shield">
-              <ShieldCheck size={14} />
-              <span>
-                {body.tracking_count > 0
-                  ? S.blockedTrackers(body.tracking_count)
-                  : "No trackers found"}
-              </span>
+  const frameRef = useRef<HTMLIFrameElement>(null);
+  const [height, setHeight] = useState(120);
+  const [hoverUrl, setHoverUrl] = useState<string | null>(null);
+  const [confirm, setConfirm] = useState<{ href: string; text: string } | null>(null);
+
+  useEffect(() => {
+    const frame = frameRef.current;
+    if (!frame) return;
+    let ro: ResizeObserver | undefined;
+    let roFrame: ResizeObserver | undefined;
+    const anchorOf = (t: EventTarget | null) =>
+      (t as Element | null)?.closest?.("a[href]") as HTMLAnchorElement | null;
+    const fit = () => {
+      const doc = frame.contentDocument;
+      if (doc?.documentElement) {
+        setHeight(Math.max(40, doc.documentElement.scrollHeight));
+      }
+    };
+    const onClick = (e: MouseEvent) => {
+      const a = anchorOf(e.target);
+      if (!a) return;
+      e.preventDefault();
+      const href = a.getAttribute("href") ?? "";
+      const text = a.textContent ?? "";
+      if (linkTextMismatch(text, href)) setConfirm({ href, text: text.trim() });
+      else openLink(href);
+    };
+    const onOver = (e: MouseEvent) => setHoverUrl(anchorOf(e.target)?.getAttribute("href") ?? null);
+    const onLoad = () => {
+      fit();
+      const doc = frame.contentDocument;
+      if (!doc) return;
+      doc.addEventListener("click", onClick);
+      doc.addEventListener("mouseover", onOver);
+      doc.addEventListener("mouseleave", () => setHoverUrl(null));
+      // Capture-phase load/error ensures iframe height grows as proxied images finish loading.
+      doc.addEventListener("load", fit, true);
+      doc.addEventListener("error", fit, true);
+      if (typeof ResizeObserver !== "undefined" && doc.documentElement) {
+        ro = new ResizeObserver(fit);
+        ro.observe(doc.documentElement);
+      }
+    };
+    frame.addEventListener("load", onLoad);
+    if (typeof ResizeObserver !== "undefined") {
+      roFrame = new ResizeObserver(fit);
+      roFrame.observe(frame);
+    }
+    return () => {
+      frame.removeEventListener("load", onLoad);
+      ro?.disconnect();
+      roFrame?.disconnect();
+    };
+  }, [body.html]);
+
+  if (!body.html) {
+    return <pre className="mail-text">{body.text || body.snippet || ""}</pre>;
+  }
+  return (
+    <div className="mail-frame-wrap">
+      {(body.blocked_images > 0 || body.tracking_count > 0) && (
+        <div className="badge-row" data-testid="tracking-badge">
+          <span className="badge badge--shield">
+            <IconShield size={14} />
+            <span>
+              {body.tracking_count > 0
+                ? S.blockedTrackers(body.tracking_count)
+                : S.remoteImagesBlocked(body.blocked_images)}
             </span>
-            {body.blocked_images > 0 && (
-              <div className="badge-row__actions">
-                <button
-                  type="button"
-                  className="link-button"
-                  data-testid="show-images"
-                  title={S.imagesAllowedNote}
-                  onClick={() =>
-                    ipc
-                      .messageBody(messageId, true)
-                      .then(() => onReload())
-                      .catch(() => {})
-                  }
-                >
-                  <Image size={13} />
-                  <span>{S.showImages}</span>
-                </button>
-                <button
-                  type="button"
-                  className="link-button"
-                  data-testid="show-images-always"
-                  title={S.imagesAllowedNote}
-                  onClick={() =>
-                    ipc
-                      .setSenderImages(messageId, true)
-                      .then(() => onReload())
-                      .catch(() => {})
-                  }
-                >
-                  <span>{S.showImagesAlways}</span>
-                </button>
-              </div>
-            )}
-          </div>
-        )}
+          </span>
+          {body.blocked_images > (body.tracking_count ?? 0) && (
+            <div className="badge-row__actions">
+              <button
+                type="button"
+                className="link-button"
+                data-testid="show-images"
+                title={S.imagesAllowedNote}
+                onClick={onShowImages}
+              >
+                <IconImage size={13} />
+                <span>{S.loadImages}</span>
+              </button>
+              <button
+                type="button"
+                className="link-button"
+                data-testid="show-images-always"
+                title={S.imagesAllowedNote}
+                onClick={onAlwaysShowImages}
+              >
+                <span>{S.alwaysFromSender}</span>
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+      <div className="mail-paper">
         <iframe
+          ref={frameRef}
           title={S.mailFrameTitle}
-          sandbox=""
+          sandbox={MAIL_FRAME_SANDBOX}
           srcDoc={body.html}
           className="mail-frame"
           data-testid="mail-frame"
+
+          style={{ height }}
         />
+        {hoverUrl && (
+          <div className="mail-link-preview" data-testid="link-preview" role="status">
+            {hoverUrl}
+          </div>
+        )}
       </div>
-    );
-  }
-  return <pre className="mail-text">{body.text ?? body.snippet}</pre>;
+      {confirm && (
+        <div className="link-confirm" role="alertdialog" aria-label={S.linkMismatchTitle} data-testid="link-confirm">
+          <strong>{S.linkMismatchTitle}</strong>
+          <p>{S.linkMismatchBody(confirm.text, hostOf(confirm.href) ?? confirm.href)}</p>
+          <div className="link-confirm__actions">
+            <UiButton variant="secondary" onClick={() => setConfirm(null)}>
+              {S.cancel}
+            </UiButton>
+            <UiButton
+              variant="primary"
+              onClick={() => {
+                openLink(confirm.href);
+                setConfirm(null);
+              }}
+            >
+              {S.openLink}
+            </UiButton>
+          </div>
+        </div>
+      )}
+    </div>
+  );
 }
 
 function MessageCard({
   m,
   threadSubject,
-  onMarkRead,
-  onRefresh,
 }: {
   m: MessageRow;
   threadSubject?: string | null;
-  onMarkRead: (m: MessageRow) => void;
-  onRefresh?: () => void;
 }) {
   const [body, setBody] = useState<OpenedBody | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
+  const [showImages, setShowImages] = useState(false);
+  const [fetchState, setFetchState] = useState<"idle" | "fetching" | "failed">("idle");
 
   useEffect(() => {
     let live = true;
-    if (m.has_body) {
+    const load = () =>
       ipc
-        .messageBody(m.id)
+        .messageBody(m.id, showImages || undefined)
         .then((b) => live && setBody(b))
         .catch(() => live && setBody(null));
+    if (m.has_body) {
+      void load();
     } else {
-      // Text-only open still latches the FR-14 opened counter.
-      ipc.messageOpened(m.id).catch(() => {});
+      // Fetch-on-open (spec §4.5): download the body, then render it.
+      setFetchState("fetching");
+      ipc
+        .fetchMessageBody(m.id)
+        .then((ok) => {
+          if (!live) return;
+          if (ok) {
+            setFetchState("idle");
+            void load();
+          } else {
+            setFetchState("failed");
+            ipc.messageOpened(m.id).catch(() => {});
+          }
+        })
+        .catch(() => {
+          if (!live) return;
+          setFetchState("failed");
+          ipc.messageOpened(m.id).catch(() => {});
+        });
     }
     return () => {
       live = false;
     };
-  }, [m.id, m.has_body, reloadKey]);
+  }, [m.id, m.has_body, reloadKey, showImages]);
 
   const fromSender = m.from[0] ?? null;
   const name = senderName(fromSender);
@@ -154,63 +264,47 @@ function MessageCard({
 
         <div className="msg-meta-right">
           <span className="msg-date-time">{relativeTime(m.date)}</span>
-          <div className="msg-actions">
-            <button
-              type="button"
-              className="link-button msg-action-pill"
-              title={S.toggleUnreadTitle}
-              onClick={() => onMarkRead(m)}
-            >
-              <Mail size={13} />
-              <span>{m.unread ? S.markRead : S.markUnread}</span>
-            </button>
-            <button
-              type="button"
-              className={`link-button msg-action-pill${m.starred ? " is-starred" : ""}`}
-              title={S.toggleStarTitle}
-              aria-label={S.toggleStarTitle}
-              onClick={() =>
-                ipc
-                  .setStarred(m.id, !m.starred)
-                  .then(() => onRefresh?.())
-                  .catch(() => {})
-              }
-            >
-              <Star
-                size={13}
-                fill={m.starred ? "currentColor" : "none"}
-                style={m.starred ? { color: "var(--star-color)" } : undefined}
-              />
-              <span>{m.starred ? S.star : S.unstar}</span>
-            </button>
-            <button
-              type="button"
-              className="link-button msg-action-pill"
-              title={S.archiveTitle}
-              onClick={() =>
-                ipc
-                  .archiveMessage(m.id)
-                  .then(() => onRefresh?.())
-                  .catch(() => {})
-              }
-            >
-              <Archive size={13} />
-              <span>{S.archive}</span>
-            </button>
-          </div>
         </div>
       </header>
 
       {showCardSubject && <div className="msg-subject">{m.subject}</div>}
 
+      <InviteCard messageId={m.id} />
+
       {body ? (
         <MailFrame
           body={body}
-          messageId={m.id}
-          onReload={() => setReloadKey((k) => k + 1)}
+          onShowImages={() => setShowImages(true)}
+          onAlwaysShowImages={() =>
+            ipc
+              .setSenderImages(m.id, true)
+              .then(() => setReloadKey((k) => k + 1))
+              .catch(() => {})
+          }
         />
+      ) : fetchState === "fetching" ? (
+        <p className="mail-status" data-testid="body-downloading">
+          {S.readerDownloading}
+        </p>
       ) : (
-        <pre className="mail-text">{m.snippet}</pre>
+        <>
+          {fetchState === "failed" && (
+            <p className="mail-status mail-status--warn" data-testid="body-download-failed">
+              {S.readerDownloadFailed}{" "}
+              <button
+                type="button"
+                className="link-button"
+                onClick={() => {
+                  setFetchState("idle");
+                  setReloadKey((k) => k + 1);
+                }}
+              >
+                {S.retry}
+              </button>
+            </p>
+          )}
+          <pre className="mail-text">{m.snippet}</pre>
+        </>
       )}
     </article>
   );
@@ -228,14 +322,23 @@ export interface ReaderProps {
   onReply?: () => void;
   onArchiveThread?: () => void;
   onToggleStarThread?: () => void;
+  onSnoozeThread?: () => void;
+  onUnsnoozeThread?: () => void;
+  onDismissSnoozeChip?: () => void;
+  snoozedUntil?: number | null;
+  returnedFromSnooze?: boolean;
+  onBlockSender?: (accountId: number, email: string) => void;
   onRefresh?: () => void;
   onCompose?: () => void;
   onFocusSearch?: () => void;
   onOpenPalette?: () => void;
   onOpenShortcuts?: () => void;
+  /** Opens Settings → AI (the fix for most AI failures, A-3). */
+  onOpenAiSettings?: () => void;
+  onContextMenuThread?: (thrid: string, x: number, y: number) => void;
 }
 
-export function Reader({
+export const Reader = memo(function Reader({
   messages,
   onMarkRead,
   aiEnabled,
@@ -244,44 +347,68 @@ export function Reader({
   onReply,
   onArchiveThread,
   onToggleStarThread,
+  onSnoozeThread,
+  onUnsnoozeThread,
+  onDismissSnoozeChip,
+  snoozedUntil,
+  returnedFromSnooze,
+  onBlockSender,
   onRefresh,
   onCompose,
   onFocusSearch,
   onOpenPalette,
   onOpenShortcuts,
+  onOpenAiSettings,
+  onContextMenuThread,
 }: ReaderProps) {
   const [summary, setSummary] = useState<string | null>(null);
   const [summaryBusy, setSummaryBusy] = useState(false);
+  const [summaryFailure, setSummaryFailure] = useState<AiFailure | null>(null);
+  const [summaryCached, setSummaryCached] = useState(false);
   const summarizeReqRef = useRef(0);
 
-  // Reset thread summary and invalidate any in-flight stream when switching threads
+  // Reset thread summary, invalidate any in-flight stream when switching
+  // threads, and show a cached summary of an unchanged thread instantly.
   useEffect(() => {
-    summarizeReqRef.current += 1;
+    const reqId = ++summarizeReqRef.current;
     setSummary(null);
     setSummaryBusy(false);
-  }, [threadId]);
+    setSummaryFailure(null);
+    setSummaryCached(false);
+    if (returnedFromSnooze && threadId && onDismissSnoozeChip) {
+      onDismissSnoozeChip();
+    }
+    if (!threadId || !aiEnabled) return;
+    ipc
+      .aiSummaryCached(threadId)
+      .then((c) => {
+        if (c && reqId === summarizeReqRef.current) {
+          setSummary(c.summary);
+          setSummaryCached(true);
+        }
+      })
+      .catch(() => {});
+  }, [threadId, aiEnabled]);
 
   if (messages.length === 0) {
     return (
       <div className="pane-reader empty" role="status">
         <div className="reader-empty-card">
-          <div className="reader-empty-icon">
-            <Mail size={20} />
+          <div className="reader-empty-icon" aria-hidden="true">
+            <IconMail size={28} />
           </div>
           <h2 className="reader-empty-title">{S.noSelection}</h2>
           <p className="reader-empty-desc">
-            Select a conversation from the list, or use keyboard shortcuts to
-            compose and navigate.
+            Select a thread from the list or use the unified command bar above.
           </p>
 
           {(onCompose || onFocusSearch || onOpenPalette || onOpenShortcuts) && (
-            <div className="reader-empty-actions">
+            <div className="reader-empty-actions-grid">
               {onCompose && (
                 <UiButton
                   variant="primary"
                   size="sm"
-                  pill
-                  icon={<SquarePen size={14} />}
+                  icon={<IconCompose size={14} />}
                   kbd="C"
                   onClick={onCompose}
                 >
@@ -292,8 +419,7 @@ export function Reader({
                 <UiButton
                   variant="secondary"
                   size="sm"
-                  pill
-                  icon={<Search size={14} />}
+                  icon={<IconSearch size={14} />}
                   kbd="/"
                   onClick={onFocusSearch}
                 >
@@ -304,20 +430,18 @@ export function Reader({
                 <UiButton
                   variant="secondary"
                   size="sm"
-                  pill
-                  icon={<SlidersHorizontal size={14} />}
+                  icon={<IconCommand size={14} />}
                   kbd="Ctrl+K"
                   onClick={onOpenPalette}
                 >
-                  Command palette
+                  Commands
                 </UiButton>
               )}
               {onOpenShortcuts && (
                 <UiButton
                   variant="subtle"
                   size="sm"
-                  pill
-                  icon={<Keyboard size={14} />}
+                  icon={<IconKeyboard size={14} />}
                   kbd="?"
                   onClick={onOpenShortcuts}
                 >
@@ -361,13 +485,7 @@ export function Reader({
   ];
 
   const triggerReply = () => {
-    if (onReply) {
-      onReply();
-    } else {
-      window.dispatchEvent(
-        new KeyboardEvent("keydown", { key: "r", bubbles: true }),
-      );
-    }
+    onReply?.();
   };
 
   const triggerArchive = () => {
@@ -395,37 +513,59 @@ export function Reader({
   const runSummarize = () => {
     if (!threadId) return;
     const reqId = ++summarizeReqRef.current;
+    const live = () => reqId === summarizeReqRef.current;
     setSummaryBusy(true);
+    setSummaryFailure(null);
+    setSummaryCached(false);
     setSummary("");
     ipc
       .aiStream(
         "ai_summarize",
         { threadId },
         (t) => {
-          if (reqId === summarizeReqRef.current) {
-            setSummary((s) => (s ?? "") + t);
-          }
+          if (live()) setSummary((s) => (s ?? "") + t);
         },
         (n) => {
-          if (reqId === summarizeReqRef.current) {
-            setSummary((s) => `${s ?? ""}\n[${n}]`);
-          }
+          if (live()) setSummary((s) => `${s ?? ""}\n[${n}]`);
         },
         () => {
-          if (reqId === summarizeReqRef.current) {
-            setSummaryBusy(false);
-          }
+          if (live()) setSummaryBusy(false);
+        },
+        (f) => {
+          if (!live()) return;
+          setSummaryFailure(f);
+          setSummaryBusy(false);
         },
       )
-      .catch(() => {
-        if (reqId === summarizeReqRef.current) {
-          setSummaryBusy(false);
-        }
+      .catch((e) => {
+        if (!live()) return;
+        setSummaryBusy(false);
+        // The Error event normally arrived first; keep it, else show the raw error.
+        setSummaryFailure(
+          (prev) => prev ?? { kind: "provider", message: String(e), action: "retry" },
+        );
       });
   };
 
+  const cancelSummarize = () => {
+    summarizeReqRef.current += 1;
+    setSummaryBusy(false);
+    setSummary(null);
+  };
+
   return (
-    <div className="pane-reader" data-testid="reader">
+    <div
+      className="pane-reader"
+      data-testid="reader"
+      onContextMenu={(e) => {
+        if (!threadId || !onContextMenuThread) return;
+        const t = e.target as HTMLElement | null;
+        if (t?.closest("input, textarea, [contenteditable='true']")) return;
+        e.preventDefault();
+        e.stopPropagation();
+        onContextMenuThread(threadId, e.clientX, e.clientY);
+      }}
+    >
       <header className="reader-toolbar">
         <div className="reader-action-group">
           <button
@@ -434,7 +574,7 @@ export function Reader({
             title="Archive thread (e)"
             onClick={triggerArchive}
           >
-            <Archive size={14} />
+            <IconArchive size={14} />
             <span>{S.archive}</span>
             <Kbd size="xs">e</Kbd>
           </button>
@@ -446,7 +586,7 @@ export function Reader({
               if (latest) onMarkRead(latest);
             }}
           >
-            <Mail size={14} />
+            <IconMail size={14} />
             <span>{latest?.unread ? S.markRead : S.markUnread}</span>
             <Kbd size="xs">u</Kbd>
           </button>
@@ -456,9 +596,9 @@ export function Reader({
             title="Star thread (s)"
             onClick={triggerStar}
           >
-            <Star
+            <IconStar
               size={14}
-              fill={latest?.starred ? "currentColor" : "none"}
+              filled={latest?.starred}
               style={latest?.starred ? { color: "var(--star-color)" } : undefined}
             />
             <span>{latest?.starred ? "Starred" : "Star"}</span>
@@ -470,10 +610,35 @@ export function Reader({
             title="Reply (r)"
             onClick={triggerReply}
           >
-            <Reply size={14} />
+            <IconReply size={14} />
             <span>Reply</span>
             <Kbd size="xs">r</Kbd>
           </button>
+          {onSnoozeThread && (
+            <button
+              type="button"
+              className="reader-btn"
+              title="Snooze (h)"
+              data-testid="reader-snooze"
+              onClick={onSnoozeThread}
+            >
+              <IconClock size={14} />
+              <span>{S.snoozeAction}</span>
+              <Kbd size="xs">h</Kbd>
+            </button>
+          )}
+          {onBlockSender && latest?.from?.[0]?.email && (
+            <button
+              type="button"
+              className="reader-btn"
+              title={S.blockSender}
+              data-testid="reader-block-sender"
+              onClick={() => onBlockSender(latest.account_id, latest.from![0]!.email)}
+            >
+              <IconShield size={14} />
+              <span>{S.blockSender}</span>
+            </button>
+          )}
         </div>
 
         {aiEnabled && threadId && (
@@ -485,7 +650,7 @@ export function Reader({
               disabled={summaryBusy}
               onClick={runSummarize}
             >
-              <Sparkles size={14} />
+              <IconSparkle size={14} />
               <span>{summaryBusy ? S.aiSummarizing : S.aiSummarize}</span>
             </button>
             <button
@@ -494,7 +659,7 @@ export function Reader({
               data-testid="ai-draft-reply"
               onClick={() => onDraftReply(threadId, "Reply to this thread")}
             >
-              <Sparkles size={14} />
+              <IconSparkle size={14} />
               <span>{S.aiDraftReply}</span>
             </button>
           </div>
@@ -510,24 +675,81 @@ export function Reader({
             {messages.length} {messages.length === 1 ? "message" : "messages"}
           </BadgePill>
         </div>
+        {snoozedUntil && onUnsnoozeThread && (
+          <div className="reader-snooze-banner" data-testid="reader-snooze-banner">
+            <IconClock size={13} />
+            <span>{S.snoozeUntilLabel(formatParsedTime(snoozedUntil))}</span>
+            <button
+              type="button"
+              className="link-button"
+              data-testid="reader-unsnooze"
+              onClick={onUnsnoozeThread}
+            >
+              {S.unsnoozeAction}
+            </button>
+          </div>
+        )}
 
-        {summary !== null && (
+        {(summary !== null || summaryFailure) && (
           <div className="ai-summary-card">
             <div className="ai-summary-head">
-              <Sparkles size={14} />
+              <IconSparkle size={14} />
               <span>AI Thread Summary</span>
+              {summaryCached && <span className="ai-summary-tag">{S.aiSummaryCached}</span>}
+              {summaryBusy ? (
+                <button
+                  type="button"
+                  className="link-button"
+                  data-testid="ai-summary-cancel"
+                  onClick={cancelSummarize}
+                >
+                  {S.aiCancel}
+                </button>
+              ) : (
+                summary && (
+                  <button
+                    type="button"
+                    className="link-button"
+                    data-testid="ai-summary-regenerate"
+                    onClick={runSummarize}
+                  >
+                    {S.aiRegenerate}
+                  </button>
+                )
+              )}
               <button
                 type="button"
                 className="ai-summary-close"
                 aria-label="Close summary"
-                onClick={() => setSummary(null)}
+                onClick={() => {
+                  cancelSummarize();
+                  setSummaryFailure(null);
+                }}
               >
-                <X size={13} />
+                <IconDismiss size={13} />
               </button>
             </div>
-            <pre className="ai-summary ai-summary-body" data-testid="ai-summary">
-              {summary || "Generating summary…"}
-            </pre>
+            {summaryFailure ? (
+              <AiFailureBanner
+                failure={summaryFailure}
+                testId="ai-summary-error"
+                onOpenAiSettings={onOpenAiSettings}
+                onEnableAi={() => {
+                  void ipc
+                    .aiSetEnabled(true)
+                    .then(() => {
+                      setSummaryFailure(null);
+                      runSummarize();
+                    })
+                    .catch(() => {});
+                }}
+                onRetry={runSummarize}
+              />
+            ) : (
+              <pre className="ai-summary ai-summary-body" data-testid="ai-summary">
+                {summary || (summaryBusy ? S.aiSummaryWaiting : "")}
+              </pre>
+            )}
           </div>
         )}
 
@@ -536,8 +758,6 @@ export function Reader({
             key={m.id}
             m={m}
             threadSubject={latest?.subject ?? ""}
-            onMarkRead={onMarkRead}
-            onRefresh={onRefresh}
           />
         ))}
 
@@ -545,7 +765,7 @@ export function Reader({
           {aiEnabled && threadId && (
             <div className="quick-reply-chips">
               <span className="quick-reply-chips__label">
-                <Sparkles size={12} />
+                <IconSparkle size={12} />
                 <span>AI quick replies</span>
               </span>
               {quickChips.map((chip) => (
@@ -555,7 +775,7 @@ export function Reader({
                   className="quick-chip"
                   onClick={() => onDraftReply(threadId, chip)}
                 >
-                  <Sparkles size={11} />
+                  <IconSparkle size={11} />
                   <span>{chip}</span>
                 </button>
               ))}
@@ -566,7 +786,7 @@ export function Reader({
             className="quick-reply-trigger"
             onClick={triggerReply}
           >
-            <Reply size={14} />
+            <IconReply size={14} />
             <span>Reply to {senderName(latest?.from[0] ?? null)}…</span>
             <Kbd size="xs" className="quick-reply-kbd">
               R
@@ -576,4 +796,4 @@ export function Reader({
       </div>
     </div>
   );
-}
+});

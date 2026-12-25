@@ -2,3 +2,7 @@ allowBuilds:
   edgedriver: true
   esbuild: true
   geckodriver: false
+minimumReleaseAgeExclude:
+  - dockview-core@8.10.0
+  - dockview-react@8.10.0
+  - dockview@8.10.0

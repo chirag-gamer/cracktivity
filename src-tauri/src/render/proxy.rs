@@ -14,6 +14,43 @@ use base64::Engine;
 /// Max proxied image size (attachments-style cap; remote images are layout
 /// assets, not documents).
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+/// Concurrent upstream fetches (WebView2 opens ~6 per origin; extra image
+/// requests queue instead of immediately returning 503).
+const MAX_IN_FLIGHT: usize = 16;
+static IN_FLIGHT: (std::sync::Mutex<usize>, std::sync::Condvar) =
+    (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+struct SlotGuard;
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        if let Ok(mut active) = IN_FLIGHT.0.lock() {
+            *active = active.saturating_sub(1);
+            IN_FLIGHT.1.notify_one();
+        }
+    }
+}
+
+fn acquire_slot(shutdown: &std::sync::atomic::AtomicBool) -> Option<SlotGuard> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+    let mut active = IN_FLIGHT.0.lock().ok()?;
+    while *active >= MAX_IN_FLIGHT {
+        if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        if rem.is_zero() {
+            return None;
+        }
+        let (guard, timeout) = IN_FLIGHT.1.wait_timeout(active, rem).ok()?;
+        active = guard;
+        if timeout.timed_out() && *active >= MAX_IN_FLIGHT {
+            return None;
+        }
+    }
+    *active += 1;
+    Some(SlotGuard)
+}
 
 pub struct ImageProxy {
     /// `http://127.0.0.1:<port>` — embedded into rendered documents.
@@ -67,7 +104,16 @@ pub fn start() -> std::io::Result<ImageProxy> {
             }
             let Ok(mut stream) = stream else { continue };
             let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
-            serve_one(&mut stream);
+            // One thread per image; wait for a slot if >MAX_IN_FLIGHT arrive in
+            // a single newsletter burst instead of failing images with 503.
+            let shutdown_req = Arc::clone(&shutdown_c);
+            std::thread::spawn(move || {
+                let Some(_slot) = acquire_slot(&shutdown_req) else {
+                    let _ = stream.write_all(&respond(503, "busy"));
+                    return;
+                };
+                serve_one(&mut stream);
+            });
         }
     });
     Ok(ImageProxy {
@@ -96,12 +142,14 @@ fn serve_one(stream: &mut std::net::TcpStream) {
     let Some(request_line) = request.lines().next() else {
         return;
     };
-    let status_line = handle_request(request_line);
-    let _ = stream.write_all(status_line.as_bytes());
+    let response = handle_request(request_line);
+    let _ = stream.write_all(&response);
     let _ = stream.flush();
 }
 
-fn handle_request(request_line: &str) -> String {
+/// Full HTTP response as raw bytes. Image bodies are binary and must never
+/// pass through a `String` (RC-11: `from_utf8_lossy` corrupted every image).
+fn handle_request(request_line: &str) -> Vec<u8> {
     let mut parts = request_line.split_whitespace();
     let _method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("");
@@ -137,7 +185,8 @@ fn handle_request(request_line: &str) -> String {
     // Plain HTTP image hosts are allowed (newsletters do that); no referer,
     // no cookies, a hard timeout and size cap.
     let config = ureq::config::Config::builder()
-        .max_redirects(4)
+        .http_status_as_error(false)
+        .max_redirects(5)
         .timeout_global(Some(std::time::Duration::from_secs(30)))
         .build();
     let agent = ureq::Agent::new_with_config(config);
@@ -145,12 +194,22 @@ fn handle_request(request_line: &str) -> String {
     let response = match agent
         .get(&target)
         // No Referer header at all (an empty value would still be sent).
-        .header("Accept", "image/*")
+        .header(
+            "Accept",
+            "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+        )
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        )
         .call()
     {
         Ok(r) => r,
         Err(_) => return respond(502, "fetch failed"),
     };
+    if !response.status().is_success() {
+        return respond(502, "upstream error");
+    }
     let content_type = response
         .headers()
         .get("content-type")
@@ -165,17 +224,75 @@ fn handle_request(request_line: &str) -> String {
     if reader.read_to_end(&mut body).is_err() {
         return respond(502, "fetch failed");
     }
-    format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+    let final_ct = resolve_image_content_type(&content_type, &body);
+    let Some(final_ct) = final_ct else {
+        return respond(415, "not an image");
+    };
+    let mut out = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {final_ct}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
         body.len()
-    ) + &String::from_utf8_lossy(&body)
+    )
+    .into_bytes();
+    out.extend_from_slice(&body);
+    out
 }
 
-fn respond(code: u16, message: &str) -> String {
+fn resolve_image_content_type(header_ct: &str, bytes: &[u8]) -> Option<String> {
+    let lower = header_ct
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if lower.starts_with("image/") {
+        return Some(header_ct.to_string());
+    }
+    if lower.starts_with("text/html")
+        || lower == "application/xhtml+xml"
+        || lower == "application/json"
+    {
+        return None;
+    }
+    // Many CDNs serve images with generic binary/octet-stream or text/plain headers.
+    sniff_raster_image(bytes).map(|m| m.to_string())
+}
+
+fn sniff_raster_image(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.len() >= 12
+        && &bytes[4..8] == b"ftyp"
+        && matches!(&bytes[8..12], b"avif" | b"avis" | b"mif1" | b"heic")
+    {
+        Some("image/avif")
+    } else if bytes.starts_with(b"BM") {
+        Some("image/bmp")
+    } else if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
+        Some("image/x-icon")
+    } else {
+        let head = std::str::from_utf8(&bytes[..bytes.len().min(512)])
+            .ok()?
+            .trim_start();
+        if head.starts_with("<svg") || (head.starts_with("<?xml") && head.contains("<svg")) {
+            Some("image/svg+xml")
+        } else {
+            None
+        }
+    }
+}
+
+fn respond(code: u16, message: &str) -> Vec<u8> {
     format!(
         "HTTP/1.1 {code} {message}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{message}",
         message.len()
     )
+    .into_bytes()
 }
 
 #[cfg(test)]
@@ -238,5 +355,68 @@ mod tests {
         assert!(served.starts_with("HTTP/1.1 200"), "{served}");
         assert!(served.contains("Content-Type: image/png"), "{served}");
         assert!(served.ends_with("PNG!"), "{served}");
+    }
+
+    /// RC-11 regression: non-UTF-8 image bytes arrive byte-for-byte.
+    #[test]
+    fn proxy_serves_binary_bytes_exactly() {
+        let payload: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0xFF, 0xFE, 0x00,
+        ];
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = target.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut s, _) = target.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let mut resp =
+                b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 11\r\n\r\n"
+                    .to_vec();
+            resp.extend_from_slice(payload);
+            let _ = s.write_all(&resp);
+        });
+        let proxy = start().unwrap();
+        let good = proxied_url(&proxy.origin, &format!("http://127.0.0.1:{port}/p.png"));
+        let path = &good[good.find("/img").unwrap()..];
+        let mut s = std::net::TcpStream::connect(proxy.origin.replacen("http://", "", 1)).unwrap();
+        s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out);
+        let split = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let head = String::from_utf8_lossy(&out[..split]);
+        assert!(head.contains("Content-Length: 11"), "{head}");
+        assert_eq!(&out[split..], payload);
+    }
+
+    #[test]
+    fn proxy_sniffs_octet_stream_png_and_rejects_html() {
+        let png: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+        assert_eq!(
+            resolve_image_content_type("application/octet-stream", png).as_deref(),
+            Some("image/png")
+        );
+        assert_eq!(
+            resolve_image_content_type("binary/octet-stream", b"\xFF\xD8\xFF\xE0").as_deref(),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            resolve_image_content_type("application/octet-stream", b"<html>nope</html>"),
+            None
+        );
+        assert_eq!(
+            resolve_image_content_type("text/html; charset=utf-8", png),
+            None
+        );
+        assert_eq!(
+            resolve_image_content_type("text/plain", b"<svg viewBox=\"0 0 10 10\"></svg>")
+                .as_deref(),
+            Some("image/svg+xml")
+        );
+        assert_eq!(
+            resolve_image_content_type("application/octet-stream", b"\x00\x00\x00\x1cftypavif")
+                .as_deref(),
+            Some("image/avif")
+        );
     }
 }

@@ -34,6 +34,7 @@ export const thread = (n: number, over: Partial<ThreadRow> = {}): ThreadRow => (
   unread_count: n % 2 === 0 ? 1 : 0,
   starred: n === 5,
   importance: n % 2 === 0 ? "important" : "other",
+  muted: false,
   ...over,
 });
 
@@ -51,5 +52,7 @@ export const message = (n: number, over: Partial<MessageRow> = {}): MessageRow =
   snippet: `snippet ${n}`,
   has_body: n === 4,
   importance: null,
+  message_id: `<msg-${n}@x.y>`,
+  cc: [],
   ...over,
 });

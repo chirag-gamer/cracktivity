@@ -85,7 +85,12 @@ fn msg(
         thrid: None,
         body: crate::mail::transport::BodyData {
             text: Some(format!("body of {subject}")),
-            html: None,
+            message_id: Some(
+                message_id
+                    .trim_matches(|c| c == '<' || c == '>')
+                    .to_string(),
+            ),
+            ..Default::default()
         },
         internaldate_ms: dao::now_ms(),
         size: 512,
@@ -448,7 +453,7 @@ fn body_prefetch_fills_lazy_bodies() {
     let folder = dao::folder_state_by_name(env.store.conn(), env.account_id, "INBOX")
         .unwrap()
         .unwrap();
-    let fetched = super::fetch_missing_bodies(&mut t, &env.store, folder.id, 10).unwrap();
+    let fetched = super::fetch_missing_bodies(&mut t, &env.store, "INBOX", folder.id, 10).unwrap();
     assert_eq!(fetched, 3);
     let text: String = env
         .store
@@ -458,6 +463,64 @@ fn body_prefetch_fills_lazy_bodies() {
         })
         .unwrap();
     assert_eq!(text, "body of Subject 0");
+}
+
+/// RC-7 guard: a body whose Message-ID is not the row's is never stored
+/// (this is exactly how 416 rows got the Sent-folder body, RC-6).
+#[test]
+fn body_fetch_rejects_mismatched_message_id() {
+    let env = env();
+    let mut t = crate::mail::mock::MockTransport::new(mailbox_with(2));
+    super::sync_folder(
+        &mut t,
+        &env.store,
+        env.account_id,
+        "INBOX",
+        &Default::default(),
+    )
+    .unwrap();
+    // Server answers UID 1 with some other message's body.
+    t.active_mailbox()
+        .messages
+        .get_mut(&1)
+        .unwrap()
+        .body
+        .message_id = Some("someone-else@x".into());
+    let folder = dao::folder_state_by_name(env.store.conn(), env.account_id, "INBOX")
+        .unwrap()
+        .unwrap();
+    let fetched = super::fetch_missing_bodies(&mut t, &env.store, "INBOX", folder.id, 10).unwrap();
+    assert_eq!(fetched, 1, "only the matching message is stored");
+    let uid1: Option<String> = env
+        .store
+        .conn()
+        .query_row("SELECT body_text FROM messages WHERE uid = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(uid1.is_none(), "mismatched body must not be written");
+}
+
+/// The prefetch selects its own mailbox instead of trusting whatever the
+/// previous sync step left selected (the pre-D-053 Sent-folder bug).
+#[test]
+fn fetch_missing_bodies_selects_its_own_mailbox() {
+    let env = env();
+    let mut t = crate::mail::mock::MockTransport::new(mailbox_with(1));
+    super::sync_folder(
+        &mut t,
+        &env.store,
+        env.account_id,
+        "INBOX",
+        &Default::default(),
+    )
+    .unwrap();
+    t.selected = Some("[Gmail]/Sent Mail".into());
+    let folder = dao::folder_state_by_name(env.store.conn(), env.account_id, "INBOX")
+        .unwrap()
+        .unwrap();
+    super::fetch_missing_bodies(&mut t, &env.store, "INBOX", folder.id, 10).unwrap();
+    assert_eq!(t.selected.as_deref(), Some("INBOX"));
 }
 
 #[test]
@@ -703,5 +766,106 @@ fn sent_sync_feeds_the_followup_view() {
     )
     .unwrap()
     .is_empty());
+    cleanup(&e.dek_target);
+}
+
+#[test]
+fn backfill_crosses_uid_gaps() {
+    let e = env();
+    let mut mb = crate::mail::mock::MockMailbox {
+        name: "INBOX".into(),
+        uidvalidity: 1,
+        uidnext: 1,
+        ..Default::default()
+    };
+    for i in 1..=3 {
+        mb.push(msg(&format!("early-{i}"), "a@x", None, "a@x", &[]));
+    }
+    mb.uidnext = 505;
+    for i in 505..=507 {
+        mb.push(msg(&format!("recent-{i}"), "b@x", None, "b@x", &[]));
+    }
+    let mut t = crate::mail::mock::MockTransport::new(mb);
+    let opts = SyncOptions {
+        batch_size: 2,
+        backfill_days: 30,
+    };
+    let out = sync_folder(&mut t, &e.store, e.account_id, "INBOX", &opts).unwrap();
+    assert_eq!(out.backfilled, 6, "all messages across UID gap synced");
+
+    let count: i64 = e
+        .store
+        .conn()
+        .query_row("SELECT count(*) FROM messages", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 6);
+    let cursor: u32 = e
+        .store
+        .conn()
+        .query_row(
+            "SELECT highest_uid FROM folders WHERE name = 'INBOX'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(cursor, 1, "backfill completes past the gap");
+    cleanup(&e.dek_target);
+}
+
+#[test]
+fn store_fetched_body_marks_empty_mime_as_has_body() {
+    let e = env();
+    let folder = dao::upsert_folder(
+        e.store.conn(),
+        e.account_id,
+        "INBOX",
+        Some("inbox"),
+        &dao::FolderUpsert {
+            uidvalidity: 1,
+            uidnext: 2,
+            highestmodseq: None,
+        },
+    )
+    .unwrap()
+    .unwrap();
+    dao::insert_messages(
+        e.store.conn(),
+        e.account_id,
+        folder.id,
+        &[dao::NewMessage {
+            uid: 1,
+            message_id: Some("<empty@x.io>".into()),
+            subject: Some("Attachment only".into()),
+            thrid: Some("t-empty".into()),
+            ..Default::default()
+        }],
+    )
+    .unwrap();
+    let row_id: i64 = e
+        .store
+        .conn()
+        .query_row("SELECT id FROM messages WHERE uid = 1", [], |r| r.get(0))
+        .unwrap();
+    let body = crate::mail::transport::BodyData {
+        text: None,
+        html: None,
+        message_id: Some("empty@x.io".into()),
+        inline_parts: vec![],
+        calendars: vec![],
+    };
+    assert!(super::store_fetched_body(
+        e.store.conn(),
+        row_id,
+        1,
+        Some("Attachment only"),
+        Some("<empty@x.io>"),
+        &body,
+    )
+    .unwrap());
+    let stored = crate::store::queries::message_body(e.store.conn(), row_id)
+        .unwrap()
+        .unwrap();
+    assert!(stored.text.is_some());
+    assert_eq!(stored.snippet, "Attachment only");
     cleanup(&e.dek_target);
 }

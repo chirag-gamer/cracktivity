@@ -18,6 +18,16 @@ pub struct AccountSummary {
     pub enabled: bool,
     /// Unread messages across the account's inbox folders.
     pub unread: i64,
+    pub color: Option<String>,
+    pub initials: Option<String>,
+    pub notify_mode: String,
+    pub auth_type: String,
+    pub last_ok_at: Option<i64>,
+    pub imap_host: Option<String>,
+    pub imap_port: Option<u16>,
+    pub smtp_host: Option<String>,
+    pub smtp_port: Option<u16>,
+    pub signature: Option<String>,
 }
 
 pub fn list_accounts(conn: &Connection) -> Result<Vec<AccountSummary>, StoreError> {
@@ -25,7 +35,9 @@ pub fn list_accounts(conn: &Connection) -> Result<Vec<AccountSummary>, StoreErro
         "SELECT a.id, a.provider, a.email, a.display_name, a.sync_state, a.enabled,
                 (SELECT COUNT(*) FROM messages m
                  JOIN folders f ON f.id = m.folder_id AND f.role = 'inbox'
-                 WHERE m.account_id = a.id AND m.unread = 1)
+                 WHERE m.account_id = a.id AND m.unread = 1),
+                a.color, a.initials, a.notify_mode, a.auth_type, a.last_full_sync_at,
+                a.imap_host, a.imap_port, a.smtp_host, a.smtp_port, a.signature
          FROM accounts a ORDER BY a.ord, a.id",
     )?;
     let rows = stmt
@@ -38,6 +50,16 @@ pub fn list_accounts(conn: &Connection) -> Result<Vec<AccountSummary>, StoreErro
                 sync_state: r.get(4)?,
                 enabled: r.get(5)?,
                 unread: r.get(6)?,
+                color: r.get(7)?,
+                initials: r.get(8)?,
+                notify_mode: r.get(9)?,
+                auth_type: r.get(10)?,
+                last_ok_at: r.get(11)?,
+                imap_host: r.get(12)?,
+                imap_port: r.get(13)?,
+                smtp_host: r.get(14)?,
+                smtp_port: r.get(15)?,
+                signature: r.get(16)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -51,12 +73,49 @@ pub enum Scope {
     Account(i64),
 }
 
-/// Importance filter on the list view (FR-11 split views).
+/// Importance filter on the list view (FR-11 split views: Important + All).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportanceFilter {
     All,
     Important,
-    Other,
+}
+
+/// Which mailbox folder role the list/thread view renders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderFilter {
+    Inbox,
+    Sent,
+    Drafts,
+    Archive,
+    Junk,
+    Trash,
+    Snoozed,
+}
+
+impl FolderFilter {
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("sent") => Self::Sent,
+            Some("drafts") => Self::Drafts,
+            Some("archive") => Self::Archive,
+            Some("junk") | Some("spam") => Self::Junk,
+            Some("trash") => Self::Trash,
+            Some("snoozed") => Self::Snoozed,
+            _ => Self::Inbox,
+        }
+    }
+
+    pub fn as_role(self) -> &'static str {
+        match self {
+            Self::Inbox => "inbox",
+            Self::Sent => "sent",
+            Self::Drafts => "drafts",
+            Self::Archive => "archive",
+            Self::Junk => "junk",
+            Self::Trash => "trash",
+            Self::Snoozed => "snoozed",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -72,6 +131,9 @@ pub struct ThreadRow {
     pub unread_count: i64,
     pub starred: bool,
     pub importance: Option<String>,
+    pub muted: bool,
+    pub snoozed_until: Option<i64>,
+    pub returned_from_snooze: bool,
 }
 
 fn map_thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadRow> {
@@ -96,24 +158,44 @@ fn map_thread_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadRow> {
         unread_count: r.get(8)?,
         starred: r.get::<_, i64>(9)? != 0,
         importance: r.get(10)?,
+        muted: r.get::<_, i64>(11)? != 0,
+        snoozed_until: r.get(12)?,
+        returned_from_snooze: r.get::<_, i64>(13)? != 0,
     })
 }
 
-const THREAD_ROW_SELECT: &str = "m.thrid, m.account_id, a.email AS account_email,
-       COALESCE(m.subject, ''), COALESCE(m.snippet, ''), m.from_json,
-       COALESCE(m.date_recv, m.date_sent, 0) AS last_date,
-       (SELECT COUNT(*) FROM messages x WHERE x.thrid = m.thrid) AS msg_count,
-       (SELECT COALESCE(SUM(x.unread), 0) FROM messages x WHERE x.thrid = m.thrid) AS unread_count,
-       (SELECT COALESCE(MAX(x.starred), 0) FROM messages x WHERE x.thrid = m.thrid) AS starred,
-       m.importance";
+const ARCHIVE_PREDICATE_M: &str = "(
+  f.role = 'archive'
+  OR (
+    f.role = 'all'
+    AND NOT EXISTS (
+      SELECT 1 FROM folders af WHERE af.account_id = m.account_id AND af.role = 'archive'
+    )
+    AND (
+      m.message_id IS NULL
+      OR NOT EXISTS (
+        SELECT 1 FROM messages mx
+        JOIN folders fx ON fx.id = mx.folder_id
+        WHERE mx.account_id = m.account_id
+          AND mx.message_id = m.message_id
+          AND fx.role IN ('inbox', 'trash', 'junk', 'drafts', 'sent')
+      )
+    )
+    AND (
+      m.thrid IS NULL
+      OR NOT EXISTS (
+        SELECT 1 FROM messages mx
+        JOIN folders fx ON fx.id = mx.folder_id
+        WHERE mx.account_id = m.account_id
+          AND mx.thrid = m.thrid
+          AND fx.role IN ('inbox', 'trash', 'junk', 'drafts')
+      )
+    )
+  )
+)";
 
-const LATEST_OF_THREAD: &str = "COALESCE(m.date_recv, m.date_sent, 0) = (
-      SELECT MAX(COALESCE(x.date_recv, x.date_sent, 0))
-      FROM messages x JOIN folders xf ON xf.id = x.folder_id AND xf.role = 'inbox'
-      WHERE x.thrid = m.thrid)";
-
-/// Thread list for a scope, newest first. One row per thread; ties on the
-/// per-thread latest timestamp are deduped here (map by thrid, keep first).
+/// Thread list for Inbox (kept for existing callers; delegates to
+/// [`thread_list_in_folder`]).
 pub fn thread_list(
     conn: &Connection,
     scope: Scope,
@@ -121,28 +203,155 @@ pub fn thread_list(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<ThreadRow>, StoreError> {
-    let mut sql = format!(
-        "SELECT {THREAD_ROW_SELECT}
-         FROM messages m
-         JOIN folders f ON f.id = m.folder_id AND f.role = 'inbox'
-         JOIN accounts a ON a.id = m.account_id
-         WHERE m.thrid IS NOT NULL AND {LATEST_OF_THREAD}"
-    );
+    thread_list_in_folder(conn, scope, FolderFilter::Inbox, filter, limit, offset)
+}
+
+/// Thread list for one Smart View / mailbox folder (`inbox`, `sent`, `drafts`,
+/// `archive`, `junk`, `trash`), unified or scoped to one account. Handles Gmail
+/// `\All` archive derivation and excludes duplicate `All Mail` / hidden copies.
+pub fn thread_list_in_folder(
+    conn: &Connection,
+    scope: Scope,
+    folder: FolderFilter,
+    filter: ImportanceFilter,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<ThreadRow>, StoreError> {
     let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-    if let Scope::Account(id) = scope {
-        sql.push_str(" AND m.account_id = ?");
+    // ?1 is always `now_ms` so snooze predicates can bind cleanly in every branch.
+    args.push(Box::new(dao::now_ms()));
+
+    let count_role_clause = if matches!(folder, FolderFilter::Junk | FolderFilter::Trash) {
+        format!("COALESCE(xf.role, '') = '{}'", folder.as_role())
+    } else {
+        "COALESCE(xf.role, '') NOT IN ('junk', 'trash')".to_string()
+    };
+
+    let folder_predicate_m = match folder {
+        FolderFilter::Archive => ARCHIVE_PREDICATE_M.to_string(),
+        FolderFilter::Snoozed => "COALESCE(f.role, '') NOT IN ('junk', 'trash')
+           AND EXISTS (
+             SELECT 1 FROM thread_state ts_sn
+             WHERE ts_sn.account_id = m.account_id
+               AND ts_sn.thrid = m.thrid
+               AND ts_sn.snoozed_until > ?1
+           )"
+        .to_string(),
+        other => {
+            args.push(Box::new(other.as_role().to_string()));
+            format!("f.role = ?{}", args.len())
+        }
+    };
+
+    let account_clause = if let Scope::Account(id) = scope {
         args.push(Box::new(id));
-    }
-    if let ImportanceFilter::Important | ImportanceFilter::Other = filter {
-        sql.push_str(" AND m.importance = ?");
-        args.push(Box::new(match filter {
-            ImportanceFilter::Important => "important",
-            _ => "other",
-        }));
-    }
-    sql.push_str(" ORDER BY last_date DESC LIMIT ? OFFSET ?");
+        format!(" AND m.account_id = ?{}", args.len())
+    } else {
+        String::new()
+    };
+
+    let important_clause =
+        if matches!(filter, ImportanceFilter::Important) && folder == FolderFilter::Inbox {
+            " AND r.importance = 'important'"
+        } else {
+            ""
+        };
+
+    let muted_clause = if folder == FolderFilter::Inbox {
+        // Muted and actively snoozed threads stay out of the inbox (E-2 / FR-37).
+        " AND NOT EXISTS (
+            SELECT 1 FROM thread_state ts
+            WHERE ts.account_id = r.account_id
+              AND ts.thrid = r.thrid
+              AND ts.muted = 1
+              AND NOT (r.unread = 1 AND r.sort_date > ts.updated_at)
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM thread_state ts_sn
+            WHERE ts_sn.account_id = r.account_id
+              AND ts_sn.thrid = r.thrid
+              AND ts_sn.snoozed_until > ?1
+          )"
+    } else {
+        ""
+    };
+
     args.push(Box::new(limit));
+    let limit_idx = args.len();
     args.push(Box::new(offset));
+    let offset_idx = args.len();
+
+    let sql = format!(
+        "WITH ranked AS (
+           SELECT m.thrid, m.account_id, a.email AS account_email,
+                  COALESCE(m.subject, '') AS subject,
+                  COALESCE(m.snippet, '') AS snippet,
+                  m.from_json,
+                  COALESCE(m.date_recv, m.date_sent, 0) AS sort_date,
+                  m.importance,
+                  m.unread,
+                  ROW_NUMBER() OVER (
+                    PARTITION BY m.thrid
+                    ORDER BY COALESCE(m.date_recv, m.date_sent, 0) DESC, m.id DESC
+                  ) AS rn
+           FROM messages m
+           JOIN folders f ON f.id = m.folder_id
+           JOIN accounts a ON a.id = m.account_id
+           WHERE m.thrid IS NOT NULL
+             AND {folder_predicate_m}{account_clause}
+         ),
+         top_threads AS (
+           SELECT r.thrid, r.account_id, r.account_email, r.subject, r.snippet,
+                  r.from_json, r.sort_date, r.importance,
+                  EXISTS(
+                    SELECT 1 FROM thread_state ts
+                    WHERE ts.account_id = r.account_id AND ts.thrid = r.thrid AND ts.muted = 1
+                  ) AS muted,
+                  (SELECT ts_s.snoozed_until FROM thread_state ts_s
+                   WHERE ts_s.account_id = r.account_id AND ts_s.thrid = r.thrid AND ts_s.snoozed_until > ?1
+                   LIMIT 1) AS snoozed_until,
+                  EXISTS(
+                    SELECT 1 FROM thread_state ts_r
+                    WHERE ts_r.account_id = r.account_id AND ts_r.thrid = r.thrid AND ts_r.resurfaced_at IS NOT NULL
+                  ) AS returned_from_snooze
+           FROM ranked r
+           WHERE r.rn = 1{important_clause}{muted_clause}
+           ORDER BY r.sort_date DESC
+           LIMIT ?{limit_idx} OFFSET ?{offset_idx}
+         ),
+         dedup_msgs AS (
+           SELECT x.thrid,
+                  COALESCE(NULLIF(x.x_gm_msgid, ''), NULLIF(x.message_id, ''), CAST(x.id AS TEXT)) AS msg_key,
+                  MIN(x.id) AS min_id,
+                  MAX(x.starred) AS is_starred
+           FROM messages x
+           JOIN folders xf ON xf.id = x.folder_id
+           WHERE x.thrid IN (SELECT thrid FROM top_threads)
+             AND {count_role_clause}
+           GROUP BY x.thrid, msg_key
+         ),
+         agg AS (
+           SELECT d.thrid,
+                  COUNT(*) AS msg_count,
+                  COALESCE(SUM(mx.unread), 0) AS unread_count,
+                  COALESCE(MAX(d.is_starred), 0) AS starred
+           FROM dedup_msgs d
+           JOIN messages mx ON mx.id = d.min_id
+           GROUP BY d.thrid
+         )
+         SELECT t.thrid, t.account_id, t.account_email, t.subject, t.snippet,
+                t.from_json, t.sort_date,
+                COALESCE(agg.msg_count, 0),
+                COALESCE(agg.unread_count, 0),
+                COALESCE(agg.starred, 0),
+                t.importance,
+                t.muted,
+                t.snoozed_until,
+                t.returned_from_snooze
+         FROM top_threads t
+         LEFT JOIN agg ON agg.thrid = t.thrid
+         ORDER BY t.sort_date DESC"
+    );
 
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt
@@ -151,12 +360,7 @@ pub fn thread_list(
             map_thread_row,
         )?
         .collect::<Result<Vec<_>, _>>()?;
-    // Same-millisecond ties can yield two "latest" rows for one thread.
-    let mut seen = std::collections::HashSet::new();
-    Ok(rows
-        .into_iter()
-        .filter(|r| seen.insert(r.thrid.clone()))
-        .collect())
+    Ok(rows)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -174,11 +378,14 @@ pub struct MessageRow {
     pub snippet: String,
     pub has_body: bool,
     pub importance: Option<String>,
+    pub message_id: Option<String>,
+    pub cc: Vec<Addr>,
 }
 
 fn map_message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
     let from: Option<String> = r.get(5)?;
     let to: Option<String> = r.get(6)?;
+    let cc: Option<String> = r.get(14)?;
     Ok(MessageRow {
         id: r.get(0)?,
         account_id: r.get(1)?,
@@ -197,6 +404,10 @@ fn map_message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
         snippet: r.get(10)?,
         has_body: r.get::<_, i64>(11)? != 0,
         importance: r.get(12)?,
+        message_id: r.get(13)?,
+        cc: cc
+            .and_then(|j| serde_json::from_str(&j).ok())
+            .unwrap_or_default(),
     })
 }
 
@@ -204,28 +415,163 @@ fn map_message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
 /// `__msg-<id>` (the frontend's fallback for pre-threading search rows with
 /// a null thrid) resolves to that single message.
 pub fn thread_messages(conn: &Connection, thrid: &str) -> Result<Vec<MessageRow>, StoreError> {
-    if let Some(id) = thrid.strip_prefix("__msg-") {
+    let mut stmt = if let Some(id) = thrid.strip_prefix("__msg-") {
         if let Ok(id) = id.parse::<i64>() {
             let mut stmt = conn.prepare_cached(
                 "SELECT id, account_id, folder_id, uid, subject, from_json, to_json,
                         COALESCE(date_sent, date_recv, 0), unread, starred,
                         COALESCE(snippet, ''), body_text IS NOT NULL OR body_html IS NOT NULL,
-                        importance
+                        importance, message_id, cc_json
+                 FROM messages WHERE id = ?1",
+            )?;
+            let row = stmt.query_row(params![id], map_message_row).optional()?;
+            return Ok(row.into_iter().collect());
+        }
+        conn.prepare_cached(
+            "SELECT id, account_id, folder_id, uid, subject, from_json, to_json,
+                    COALESCE(date_sent, date_recv, 0), unread, starred,
+                    COALESCE(snippet, ''), body_text IS NOT NULL OR body_html IS NOT NULL,
+                    importance, message_id, cc_json
+             FROM messages WHERE thrid = ?1 ORDER BY COALESCE(date_sent, date_recv, 0)",
+        )?
+    } else {
+        conn.prepare_cached(
+            "SELECT id, account_id, folder_id, uid, subject, from_json, to_json,
+                    COALESCE(date_sent, date_recv, 0), unread, starred,
+                    COALESCE(snippet, ''), body_text IS NOT NULL OR body_html IS NOT NULL,
+                    importance, message_id, cc_json
+             FROM messages WHERE thrid = ?1 ORDER BY COALESCE(date_sent, date_recv, 0)",
+        )?
+    };
+    let rows = stmt
+        .query_map(params![thrid], map_message_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn role_priority(role: Option<&str>) -> u8 {
+    match role {
+        Some("inbox") => 0,
+        Some("sent") => 1,
+        Some("archive") => 2,
+        Some("drafts") => 3,
+        Some("all") => 4,
+        Some("trash") => 5,
+        Some("junk") => 6,
+        _ => 7,
+    }
+}
+
+/// Reader-facing thread fetch scoped by active folder view: excludes Trash/Junk
+/// outside their own views and deduplicates Gmail `[Gmail]/All Mail` mirrors by
+/// `(account_id, message_id)` so multi-label messages never render twice.
+pub fn thread_messages_for_view(
+    conn: &Connection,
+    thrid: &str,
+    folder: Option<FolderFilter>,
+) -> Result<Vec<MessageRow>, StoreError> {
+    if let Some(id_str) = thrid.strip_prefix("__msg-") {
+        if let Ok(id) = id_str.parse::<i64>() {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, account_id, folder_id, uid, subject, from_json, to_json,
+                        COALESCE(date_sent, date_recv, 0), unread, starred,
+                        COALESCE(snippet, ''), body_text IS NOT NULL OR body_html IS NOT NULL,
+                        importance, message_id, cc_json
                  FROM messages WHERE id = ?1",
             )?;
             let row = stmt.query_row(params![id], map_message_row).optional()?;
             return Ok(row.into_iter().collect());
         }
     }
+
+    let hidden_only = matches!(folder, Some(FolderFilter::Junk | FolderFilter::Trash));
     let mut stmt = conn.prepare_cached(
-        "SELECT id, account_id, folder_id, uid, subject, from_json, to_json,
-                COALESCE(date_sent, date_recv, 0), unread, starred,
-                COALESCE(snippet, ''), body_text IS NOT NULL OR body_html IS NOT NULL,
-                importance
-         FROM messages WHERE thrid = ?1 ORDER BY COALESCE(date_sent, date_recv, 0)",
+        "SELECT m.id, m.account_id, m.folder_id, m.uid, m.subject, m.from_json, m.to_json,
+                COALESCE(m.date_sent, m.date_recv, 0), m.unread, m.starred,
+                COALESCE(m.snippet, ''), m.body_text IS NOT NULL OR m.body_html IS NOT NULL,
+                m.importance, m.message_id, m.cc_json, m.x_gm_msgid, f.role
+         FROM messages m
+         JOIN folders f ON f.id = m.folder_id
+         WHERE m.thrid = ?1
+         ORDER BY COALESCE(m.date_sent, m.date_recv, 0) ASC, m.id ASC",
+    )?;
+    let raw = stmt
+        .query_map(params![thrid], |r| {
+            let msg = map_message_row(r)?;
+            let msg_id = msg.message_id.clone();
+            let gm_msgid: Option<String> = r.get(15)?;
+            let role: Option<String> = r.get(16)?;
+            Ok((msg, msg_id, gm_msgid, role))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut chosen: std::collections::HashMap<(i64, String), (u8, usize, MessageRow)> =
+        std::collections::HashMap::new();
+    for (idx, (msg, msg_id, gm_msgid, role)) in raw.into_iter().enumerate() {
+        let role_str = role.as_deref();
+        if hidden_only {
+            if role_str != folder.map(FolderFilter::as_role) {
+                continue;
+            }
+        } else if matches!(role_str, Some("junk") | Some("trash")) {
+            continue;
+        }
+        let dedup_key = gm_msgid
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| msg_id.filter(|s| !s.trim().is_empty()))
+            .unwrap_or_else(|| format!("__id-{}", msg.id));
+        let key = (msg.account_id, dedup_key);
+        let prio = role_priority(role_str);
+        match chosen.get(&key) {
+            Some((existing_prio, _, _)) if *existing_prio <= prio => {}
+            _ => {
+                chosen.insert(key, (prio, idx, msg));
+            }
+        }
+    }
+    let mut out: Vec<(usize, MessageRow)> = chosen
+        .into_values()
+        .map(|(_, idx, msg)| (idx, msg))
+        .collect();
+    out.sort_by_key(|(idx, m)| (m.date, *idx));
+    Ok(out.into_iter().map(|(_, m)| m).collect())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AccountUnreadDiag {
+    pub account_id: i64,
+    pub email: String,
+    pub local_unread: i64,
+    pub server_unseen: Option<i64>,
+    pub server_messages: Option<i64>,
+}
+
+/// Compares local Inbox unread counts vs the latest `STATUS (UNSEEN)` reported
+/// by each enabled account's server (B-7 Diagnostics).
+pub fn diagnostics_unread(conn: &Connection) -> Result<Vec<AccountUnreadDiag>, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT a.id, a.email,
+                COALESCE((SELECT SUM(m.unread) FROM messages m
+                          JOIN folders f ON f.id = m.folder_id
+                          WHERE f.account_id = a.id AND f.role = 'inbox'), 0),
+                (SELECT f.server_unseen FROM folders f
+                 WHERE f.account_id = a.id AND f.role = 'inbox' LIMIT 1),
+                (SELECT f.server_messages FROM folders f
+                 WHERE f.account_id = a.id AND f.role = 'inbox' LIMIT 1)
+         FROM accounts a
+         WHERE a.enabled = 1
+         ORDER BY a.ord, a.id",
     )?;
     let rows = stmt
-        .query_map(params![thrid], map_message_row)?
+        .query_map([], |r| {
+            Ok(AccountUnreadDiag {
+                account_id: r.get(0)?,
+                email: r.get(1)?,
+                local_unread: r.get(2)?,
+                server_unseen: r.get(3)?,
+                server_messages: r.get(4)?,
+            })
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
@@ -268,6 +614,9 @@ pub struct SearchRow {
     /// False for server-search-expanded rows (headers only, FR-9 AC: the
     /// merged list marks uncached results).
     pub has_body: bool,
+    /// Folder role of the winning copy (`inbox`, `sent`, `drafts`, `archive`,
+    /// `junk`, `trash`, or `all`).
+    pub folder_role: Option<String>,
 }
 
 /// Quotes each user token as an FTS5 prefix phrase so arbitrary input can
@@ -281,46 +630,205 @@ pub fn fts_query(input: &str) -> String {
         .join(" ")
 }
 
-/// Local FTS5 search over the cached mail (FR-9 v1 local-only path).
-pub fn search(conn: &Connection, query: &str, limit: i64) -> Result<Vec<SearchRow>, StoreError> {
-    let fts = fts_query(query);
-    if fts.is_empty() {
+#[derive(Debug, Clone, Default)]
+pub struct SearchFilters<'a> {
+    pub query: &'a str,
+    pub from: Option<&'a str>,
+    pub unread_only: bool,
+    pub important_only: bool,
+    pub account_id: Option<i64>,
+    /// Normalized folder scope: `"all"` (or `None`), `"email"` (inbox/sent/
+    /// archive excl. junk/trash/drafts), or concrete role (`"inbox"`, `"sent"`,
+    /// `"drafts"`, `"archive"`, `"junk"`, `"trash"`).
+    pub folder_role: Option<&'a str>,
+}
+
+fn normalized_search_folder(raw: Option<&str>) -> Option<&'static str> {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("inbox") => Some("inbox"),
+        Some("sent") => Some("sent"),
+        Some("drafts") => Some("drafts"),
+        Some("archive") => Some("archive"),
+        Some("junk") | Some("spam") => Some("junk"),
+        Some("trash") => Some("trash"),
+        Some("email") => Some("email"),
+        Some("all") | None => None,
+        _ => None,
+    }
+}
+
+/// Local FTS5 + metadata filter search over cached mail (supports unified top
+/// search tokens `#in:*`, `#from:`, `#unread`, `#important`, `#in:account`).
+pub fn search_filtered(
+    conn: &Connection,
+    filters: &SearchFilters<'_>,
+    limit: i64,
+) -> Result<Vec<SearchRow>, StoreError> {
+    let fts = fts_query(filters.query);
+    let folder_scope = normalized_search_folder(filters.folder_role);
+    let has_specific_folder = matches!(
+        folder_scope,
+        Some("inbox" | "sent" | "drafts" | "archive" | "junk" | "trash")
+    );
+    let has_meta_filter = filters.from.map(|s| !s.trim().is_empty()).unwrap_or(false)
+        || filters.unread_only
+        || filters.important_only
+        || filters.account_id.is_some()
+        || has_specific_folder;
+
+    if fts.is_empty() && !has_meta_filter {
         return Ok(Vec::new());
     }
-    let mut stmt = conn.prepare_cached(
+
+    let mut sql = String::from(
         "SELECT m.id, m.thrid, m.account_id, COALESCE(m.subject, ''),
                 COALESCE(m.snippet, ''), m.from_json,
                 COALESCE(m.date_recv, m.date_sent, 0), m.unread,
-                m.body_text IS NOT NULL OR m.body_html IS NOT NULL
-         FROM messages_fts f JOIN messages m ON m.id = f.rowid
-         WHERE messages_fts MATCH ?1
-         ORDER BY rank LIMIT ?2",
-    )?;
-    let rows = stmt
-        .query_map(params![fts, limit], |r| {
-            let from_json: Option<String> = r.get(5)?;
-            Ok(SearchRow {
-                message_id: r.get(0)?,
-                thrid: r.get(1)?,
-                account_id: r.get(2)?,
-                subject: r.get(3)?,
-                snippet: r.get(4)?,
-                from: from_json
-                    .and_then(|j| serde_json::from_str::<Vec<Addr>>(&j).ok())
-                    .and_then(|mut v| {
-                        if v.is_empty() {
-                            None
-                        } else {
-                            Some(v.remove(0))
-                        }
-                    }),
-                date: r.get(6)?,
-                unread: r.get::<_, i64>(7)? != 0,
-                has_body: r.get::<_, i64>(8)? != 0,
-            })
-        })?
+                m.body_text IS NOT NULL OR m.body_html IS NOT NULL,
+                fo.role, m.message_id
+         FROM ",
+    );
+    let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+    if fts.is_empty() {
+        sql.push_str("messages m JOIN folders fo ON fo.id = m.folder_id WHERE 1=1");
+    } else {
+        sql.push_str(
+            "messages_fts f JOIN messages m ON m.id = f.rowid JOIN folders fo ON fo.id = m.folder_id WHERE messages_fts MATCH ?",
+        );
+        args.push(Box::new(fts.clone()));
+    }
+    match folder_scope {
+        Some("email") => {
+            sql.push_str(" AND COALESCE(fo.role, 'inbox') NOT IN ('junk', 'trash', 'drafts')");
+        }
+        Some("archive") => {
+            sql.push_str(
+                " AND (
+                    fo.role = 'archive'
+                    OR (
+                      fo.role = 'all'
+                      AND NOT EXISTS (SELECT 1 FROM folders af WHERE af.account_id = m.account_id AND af.role = 'archive')
+                      AND NOT EXISTS (
+                        SELECT 1 FROM messages mx JOIN folders fx ON fx.id = mx.folder_id
+                        WHERE mx.account_id = m.account_id AND fx.role IN ('inbox','trash','junk','drafts')
+                          AND ((m.message_id IS NOT NULL AND mx.message_id = m.message_id) OR (m.thrid IS NOT NULL AND mx.thrid = m.thrid))
+                      )
+                      AND NOT EXISTS (
+                        SELECT 1 FROM messages ms JOIN folders fs ON fs.id = ms.folder_id
+                        WHERE ms.account_id = m.account_id AND fs.role = 'sent'
+                          AND m.message_id IS NOT NULL AND ms.message_id = m.message_id
+                      )
+                    )
+                  )",
+            );
+        }
+        Some(role) => {
+            sql.push_str(" AND fo.role = ?");
+            args.push(Box::new(role.to_string()));
+        }
+        None => {}
+    }
+    if let Some(from) = filters.from.map(str::trim).filter(|s| !s.is_empty()) {
+        sql.push_str(" AND INSTR(LOWER(COALESCE(m.from_json, '')), LOWER(?)) > 0");
+        args.push(Box::new(from.to_string()));
+    }
+    if filters.unread_only {
+        sql.push_str(" AND m.unread = 1");
+    }
+    if filters.important_only {
+        sql.push_str(" AND m.importance = 'important'");
+    }
+    if let Some(acc_id) = filters.account_id {
+        sql.push_str(" AND m.account_id = ?");
+        args.push(Box::new(acc_id));
+    }
+    if fts.is_empty() {
+        sql.push_str(" ORDER BY COALESCE(m.date_recv, m.date_sent, 0) DESC LIMIT ?");
+    } else {
+        sql.push_str(" ORDER BY rank LIMIT ?");
+    }
+    let fetch_limit = limit.saturating_mul(3).max(limit);
+    args.push(Box::new(fetch_limit));
+
+    let mut stmt = conn.prepare(&sql)?;
+    let raw = stmt
+        .query_map(
+            rusqlite::params_from_iter(args.iter().map(|b| b.as_ref())),
+            |r| {
+                let from_json: Option<String> = r.get(5)?;
+                let folder_role: Option<String> = r.get(9)?;
+                let rfc_msg_id: Option<String> = r.get(10)?;
+                Ok((
+                    SearchRow {
+                        message_id: r.get(0)?,
+                        thrid: r.get(1)?,
+                        account_id: r.get(2)?,
+                        subject: r.get(3)?,
+                        snippet: r.get(4)?,
+                        from: from_json
+                            .and_then(|j| serde_json::from_str::<Vec<Addr>>(&j).ok())
+                            .and_then(|mut v| {
+                                if v.is_empty() {
+                                    None
+                                } else {
+                                    Some(v.remove(0))
+                                }
+                            }),
+                        date: r.get(6)?,
+                        unread: r.get::<_, i64>(7)? != 0,
+                        has_body: r.get::<_, i64>(8)? != 0,
+                        folder_role,
+                    },
+                    rfc_msg_id,
+                ))
+            },
+        )?
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+
+    // Deduplicate cross-folder copies (Gmail [Gmail]/All Mail vs Inbox/Sent)
+    // while keeping query sort order intact.
+    let mut best_by_key: std::collections::HashMap<(i64, String), (u8, usize, SearchRow)> =
+        std::collections::HashMap::new();
+    for (idx, (row, rfc_msg_id)) in raw.into_iter().enumerate() {
+        let dedup_key = (
+            row.account_id,
+            rfc_msg_id
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("__row-{}", row.message_id)),
+        );
+        let prio = role_priority(row.folder_role.as_deref());
+        match best_by_key.get(&dedup_key) {
+            Some((existing_prio, _, _)) if *existing_prio <= prio => {}
+            Some((_, first_idx, _)) => {
+                best_by_key.insert(dedup_key, (prio, *first_idx, row));
+            }
+            None => {
+                best_by_key.insert(dedup_key, (prio, idx, row));
+            }
+        }
+    }
+    let mut ordered: Vec<(usize, SearchRow)> = best_by_key
+        .into_values()
+        .map(|(_, idx, row)| (idx, row))
+        .collect();
+    ordered.sort_by_key(|(idx, _)| *idx);
+    Ok(ordered
+        .into_iter()
+        .take(limit.max(0) as usize)
+        .map(|(_, r)| r)
+        .collect())
+}
+
+/// Local FTS5 search over the cached mail (FR-9 v1 local-only path).
+pub fn search(conn: &Connection, query: &str, limit: i64) -> Result<Vec<SearchRow>, StoreError> {
+    search_filtered(
+        conn,
+        &SearchFilters {
+            query,
+            ..Default::default()
+        },
+        limit,
+    )
 }
 
 // ------------------------------------------------------------ local mutations
@@ -708,6 +1216,439 @@ pub fn set_tracking_count(
         params![message_id, tracking_count as i64, dao::now_ms()],
     )?;
     Ok(())
+}
+
+// ------------------------------------------------------------------ mute
+
+/// Mutes or unmutes a thread (E-2): muted threads stay out of the inbox (unless
+/// a new unread message arrives) and never emit desktop notifications.
+pub fn set_thread_muted(conn: &Connection, thrid: &str, muted: bool) -> Result<(), StoreError> {
+    let accounts: Vec<i64> = {
+        let mut stmt = conn.prepare("SELECT DISTINCT account_id FROM messages WHERE thrid = ?1")?;
+        let rows = stmt
+            .query_map(params![thrid], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        rows
+    };
+    let now = dao::now_ms();
+    for acc in accounts {
+        conn.execute(
+            "INSERT INTO thread_state(account_id, thrid, muted, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(account_id, thrid) DO UPDATE SET
+               muted = excluded.muted,
+               updated_at = excluded.updated_at",
+            params![acc, thrid, muted as i64, now],
+        )?;
+    }
+    Ok(())
+}
+
+/// Message row ids belonging to `thrid` that are not already in `exclude_role`.
+pub fn thread_message_ids_for_move(
+    conn: &Connection,
+    thrid: &str,
+    exclude_role: Option<&str>,
+) -> Result<Vec<i64>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT m.id FROM messages m
+         JOIN folders f ON f.id = m.folder_id
+         WHERE m.thrid = ?1
+           AND (?2 IS NULL OR COALESCE(f.role, '') != ?2)",
+    )?;
+    let rows = stmt
+        .query_map(params![thrid, exclude_role], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(rows)
+}
+
+// ------------------------------------------------------- Folder counts & custom folders
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct FolderCount {
+    pub role: String,
+    pub unread: i64,
+    pub total: i64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct CustomFolderNode {
+    pub id: i64,
+    pub account_id: i64,
+    pub name: String,
+    pub path: Vec<String>,
+    pub unread: i64,
+    pub total: i64,
+    pub is_gmail: bool,
+}
+
+fn role_count_for(
+    conn: &Connection,
+    account_id: Option<i64>,
+    role: &str,
+) -> Result<FolderCount, StoreError> {
+    let (unread, total): (i64, i64) = match role {
+        "inbox" => {
+            let now = dao::now_ms();
+            let unread: i64 = conn.query_row(
+                "SELECT COUNT(DISTINCT COALESCE(NULLIF(m.x_gm_msgid, ''), NULLIF(m.message_id, ''), CAST(m.id AS TEXT)))
+                 FROM messages m JOIN folders f ON f.id = m.folder_id
+                 WHERE f.role = 'inbox' AND m.unread = 1
+                   AND (?1 IS NULL OR m.account_id = ?1)
+                   AND NOT EXISTS (SELECT 1 FROM thread_state ts WHERE ts.account_id = m.account_id AND ts.thrid = m.thrid AND ts.muted = 1 AND NOT (m.unread = 1 AND COALESCE(m.date_recv, m.date_sent, 0) > ts.updated_at))
+                   AND NOT EXISTS (SELECT 1 FROM thread_state ts_sn WHERE ts_sn.account_id = m.account_id AND ts_sn.thrid = m.thrid AND ts_sn.snoozed_until > ?2)",
+                params![account_id, now],
+                |r| r.get(0),
+            )?;
+            let total: i64 = conn.query_row(
+                "SELECT COUNT(DISTINCT m.thrid)
+                 FROM messages m JOIN folders f ON f.id = m.folder_id
+                 WHERE f.role = 'inbox' AND m.thrid IS NOT NULL
+                   AND (?1 IS NULL OR m.account_id = ?1)
+                   AND NOT EXISTS (SELECT 1 FROM thread_state ts_sn WHERE ts_sn.account_id = m.account_id AND ts_sn.thrid = m.thrid AND ts_sn.snoozed_until > ?2)",
+                params![account_id, now],
+                |r| r.get(0),
+            )?;
+            (unread, total)
+        }
+        "archive" => {
+            let sql_u = format!(
+                "SELECT COUNT(DISTINCT COALESCE(NULLIF(m.x_gm_msgid, ''), NULLIF(m.message_id, ''), CAST(m.id AS TEXT)))
+                 FROM messages m JOIN folders f ON f.id = m.folder_id
+                 WHERE {ARCHIVE_PREDICATE_M} AND m.unread = 1 AND (?1 IS NULL OR m.account_id = ?1)"
+            );
+            let sql_t = format!(
+                "SELECT COUNT(DISTINCT m.thrid)
+                 FROM messages m JOIN folders f ON f.id = m.folder_id
+                 WHERE {ARCHIVE_PREDICATE_M} AND m.thrid IS NOT NULL AND (?1 IS NULL OR m.account_id = ?1)"
+            );
+            let unread: i64 = conn.query_row(&sql_u, params![account_id], |r| r.get(0))?;
+            let total: i64 = conn.query_row(&sql_t, params![account_id], |r| r.get(0))?;
+            (unread, total)
+        }
+        "drafts" => {
+            let unread: i64 = conn.query_row(
+                "SELECT COUNT(DISTINCT COALESCE(NULLIF(m.x_gm_msgid, ''), NULLIF(m.message_id, ''), CAST(m.id AS TEXT)))
+                 FROM messages m JOIN folders f ON f.id = m.folder_id
+                 WHERE f.role = 'drafts' AND m.unread = 1 AND (?1 IS NULL OR m.account_id = ?1)",
+                params![account_id],
+                |r| r.get(0),
+            )?;
+            let remote_total: i64 = conn.query_row(
+                "SELECT COUNT(DISTINCT m.thrid)
+                 FROM messages m JOIN folders f ON f.id = m.folder_id
+                 WHERE f.role = 'drafts' AND m.thrid IS NOT NULL AND (?1 IS NULL OR m.account_id = ?1)",
+                params![account_id],
+                |r| r.get(0),
+            )?;
+            let local_drafts: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM drafts
+                 WHERE status IN ('draft','queued','failed') AND (?1 IS NULL OR account_id = ?1)",
+                params![account_id],
+                |r| r.get(0),
+            )?;
+            (unread, remote_total + local_drafts)
+        }
+        _ => {
+            let unread: i64 = conn.query_row(
+                "SELECT COUNT(DISTINCT COALESCE(NULLIF(m.x_gm_msgid, ''), NULLIF(m.message_id, ''), CAST(m.id AS TEXT)))
+                 FROM messages m JOIN folders f ON f.id = m.folder_id
+                 WHERE f.role = ?1 AND m.unread = 1 AND (?2 IS NULL OR m.account_id = ?2)",
+                params![role, account_id],
+                |r| r.get(0),
+            )?;
+            let total: i64 = conn.query_row(
+                "SELECT COUNT(DISTINCT m.thrid)
+                 FROM messages m JOIN folders f ON f.id = m.folder_id
+                 WHERE f.role = ?1 AND m.thrid IS NOT NULL AND (?2 IS NULL OR m.account_id = ?2)",
+                params![role, account_id],
+                |r| r.get(0),
+            )?;
+            (unread, total)
+        }
+    };
+    Ok(FolderCount {
+        role: role.to_string(),
+        unread,
+        total,
+    })
+}
+
+/// Counts for the standard six folders plus Waiting for Reply (`None` = unified).
+pub fn folder_counts(
+    conn: &Connection,
+    account_id: Option<i64>,
+) -> Result<Vec<FolderCount>, StoreError> {
+    let now = dao::now_ms();
+    let mut out = Vec::with_capacity(7);
+    for role in ["inbox", "drafts", "sent", "archive", "junk", "trash"] {
+        out.push(role_count_for(conn, account_id, role)?);
+    }
+    let scope = match account_id {
+        Some(id) => Scope::Account(id),
+        None => Scope::Unified,
+    };
+    let followups_total = waiting_for_reply(conn, scope, now, 3, 200)?.len() as i64;
+    out.push(FolderCount {
+        role: "followups".into(),
+        unread: 0,
+        total: followups_total,
+    });
+    let snoozed_total: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM thread_state
+         WHERE snoozed_until > ?1 AND (?2 IS NULL OR account_id = ?2)",
+        params![now, account_id],
+        |r| r.get(0),
+    )?;
+    out.push(FolderCount {
+        role: "snoozed".into(),
+        unread: 0,
+        total: snoozed_total,
+    });
+    Ok(out)
+}
+
+/// Non-special, selectable custom folders/labels for `account_id`.
+/// Excludes special-use roles and Gmail `[Gmail]/…` system folders.
+pub fn custom_folders(
+    conn: &Connection,
+    account_id: i64,
+) -> Result<Vec<CustomFolderNode>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT f.id, f.account_id, f.name, a.provider,
+                (SELECT COUNT(*) FROM messages m WHERE m.folder_id = f.id AND m.unread = 1) AS unread,
+                (SELECT COUNT(DISTINCT COALESCE(m.thrid, CAST(m.id AS TEXT))) FROM messages m WHERE m.folder_id = f.id) AS total
+         FROM folders f
+         JOIN accounts a ON a.id = f.account_id
+         WHERE f.account_id = ?1
+           AND f.role IS NULL
+           AND LOWER(f.name) != 'inbox'
+           AND LOWER(f.name) != '[gmail]'
+           AND LOWER(f.name) NOT LIKE '[gmail]/%'
+           AND LOWER(f.name) != '[google mail]'
+           AND LOWER(f.name) NOT LIKE '[google mail]/%'
+         ORDER BY LOWER(f.name) ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![account_id], |r| {
+            let name: String = r.get(2)?;
+            let provider: String = r.get(3)?;
+            let sep = if name.contains('/') { '/' } else { '.' };
+            let path = name
+                .split(sep)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect::<Vec<_>>();
+            let path = if path.is_empty() {
+                vec![name.clone()]
+            } else {
+                path
+            };
+            Ok(CustomFolderNode {
+                id: r.get(0)?,
+                account_id: r.get(1)?,
+                name,
+                path,
+                unread: r.get(4)?,
+                total: r.get(5)?,
+                is_gmail: provider == "gmail",
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Threads belonging to a specific non-special custom folder/label (`folder_id`).
+pub fn thread_list_custom_folder(
+    conn: &Connection,
+    account_id: i64,
+    folder_id: i64,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<ThreadRow>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT m.thrid, m.account_id, a.email AS account_email,
+                COALESCE(m.subject, ''), COALESCE(m.snippet, ''), m.from_json,
+                COALESCE(m.date_recv, m.date_sent, 0) AS last_date,
+                (SELECT COUNT(DISTINCT COALESCE(NULLIF(x.x_gm_msgid, ''), NULLIF(x.message_id, ''), CAST(x.id AS TEXT)))
+                 FROM messages x WHERE x.folder_id = ?2 AND x.thrid = m.thrid) AS msg_count,
+                (SELECT COALESCE(SUM(x.unread), 0)
+                 FROM messages x WHERE x.folder_id = ?2 AND x.thrid = m.thrid
+                   AND x.id IN (
+                     SELECT MIN(x2.id) FROM messages x2 WHERE x2.folder_id = ?2 AND x2.thrid = m.thrid
+                     GROUP BY COALESCE(NULLIF(x2.x_gm_msgid, ''), NULLIF(x2.message_id, ''), CAST(x2.id AS TEXT))
+                   )) AS unread_count,
+                (SELECT COALESCE(MAX(x.starred), 0)
+                 FROM messages x WHERE x.folder_id = ?2 AND x.thrid = m.thrid) AS starred,
+                m.importance,
+                EXISTS(
+                  SELECT 1 FROM thread_state ts
+                  WHERE ts.account_id = m.account_id AND ts.thrid = m.thrid AND ts.muted = 1
+                ) AS muted,
+                (SELECT ts_s.snoozed_until FROM thread_state ts_s
+                 WHERE ts_s.account_id = m.account_id AND ts_s.thrid = m.thrid AND ts_s.snoozed_until > ?5
+                 LIMIT 1) AS snoozed_until,
+                EXISTS(
+                  SELECT 1 FROM thread_state ts_r
+                  WHERE ts_r.account_id = m.account_id AND ts_r.thrid = m.thrid AND ts_r.resurfaced_at IS NOT NULL
+                ) AS returned_from_snooze
+         FROM messages m
+         JOIN accounts a ON a.id = m.account_id
+         WHERE m.account_id = ?1 AND m.folder_id = ?2 AND m.thrid IS NOT NULL
+           AND COALESCE(m.date_recv, m.date_sent, 0) = (
+             SELECT MAX(COALESCE(x.date_recv, x.date_sent, 0))
+             FROM messages x WHERE x.folder_id = ?2 AND x.thrid = m.thrid
+           )
+         ORDER BY last_date DESC
+         LIMIT ?3 OFFSET ?4",
+    )?;
+    let rows = stmt
+        .query_map(
+            params![account_id, folder_id, limit, offset, dao::now_ms()],
+            map_thread_row,
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut seen = std::collections::HashSet::new();
+    Ok(rows
+        .into_iter()
+        .filter(|r| seen.insert(r.thrid.clone()))
+        .collect())
+}
+
+// ------------------------------------------------------- AI summary cache
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct CachedSummary {
+    pub summary: String,
+    pub engine: String,
+    pub model: Option<String>,
+    pub created_at: i64,
+}
+
+/// `(account_id, fingerprint)` of a thread's current message set; the
+/// fingerprint changes whenever a message is added, removed or re-dated, so a
+/// cached summary is only reused for the exact same thread (A-3).
+pub fn thread_summary_key(
+    conn: &Connection,
+    thrid: &str,
+) -> Result<Option<(i64, String)>, StoreError> {
+    use sha2::{Digest, Sha256};
+    let msgs = thread_messages_for_view(conn, thrid, None)?;
+    let Some(first) = msgs.first() else {
+        return Ok(None);
+    };
+    let mut h = Sha256::new();
+    for m in &msgs {
+        h.update(format!("{}:{}|", m.id, m.date));
+    }
+    let digest: [u8; 32] = h.finalize().into();
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(Some((first.account_id, hex)))
+}
+
+pub fn save_thread_summary(
+    conn: &Connection,
+    account_id: i64,
+    thrid: &str,
+    fingerprint: &str,
+    summary: &str,
+    engine: &str,
+    model: Option<&str>,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO thread_summaries(account_id, thrid, fingerprint, summary, engine, model, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(account_id, thrid) DO UPDATE SET fingerprint = excluded.fingerprint,
+           summary = excluded.summary, engine = excluded.engine, model = excluded.model,
+           created_at = excluded.created_at",
+        params![account_id, thrid, fingerprint, summary, engine, model, dao::now_ms()],
+    )?;
+    Ok(())
+}
+
+pub fn cached_thread_summary(
+    conn: &Connection,
+    thrid: &str,
+) -> Result<Option<CachedSummary>, StoreError> {
+    let Some((account_id, fingerprint)) = thread_summary_key(conn, thrid)? else {
+        return Ok(None);
+    };
+    Ok(conn
+        .query_row(
+            "SELECT summary, engine, model, created_at FROM thread_summaries
+             WHERE account_id = ?1 AND thrid = ?2 AND fingerprint = ?3",
+            params![account_id, thrid, fingerprint],
+            |r| {
+                Ok(CachedSummary {
+                    summary: r.get(0)?,
+                    engine: r.get(1)?,
+                    model: r.get(2)?,
+                    created_at: r.get(3)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+#[cfg(test)]
+mod summary_cache_tests {
+    use super::*;
+    use crate::store::migrated_memory_conn;
+
+    #[test]
+    fn summary_cache_hit_until_thread_changes() {
+        let conn = migrated_memory_conn();
+        let acc = dao::add_account(
+            &conn,
+            &dao::NewAccount {
+                provider: "imap",
+                email: "me@x.io",
+                display_name: None,
+                auth_type: "app_password",
+                credential_ref: "r",
+                imap_host: Some("imap.x.io"),
+                imap_port: None,
+                smtp_host: None,
+                smtp_port: None,
+            },
+        )
+        .unwrap();
+        dao::upsert_folder(
+            &conn,
+            acc,
+            "INBOX",
+            Some("inbox"),
+            &dao::FolderUpsert {
+                uidvalidity: 1,
+                uidnext: 9,
+                highestmodseq: None,
+            },
+        )
+        .unwrap();
+        let folder = dao::folder_state_by_name(&conn, acc, "INBOX")
+            .unwrap()
+            .unwrap()
+            .id;
+        let mk = |uid: u32, mid: &str| dao::NewMessage {
+            uid,
+            message_id: Some(mid.into()),
+            thrid: Some("t1".into()),
+            date_recv: Some(1_000 + uid as i64),
+            ..Default::default()
+        };
+        dao::insert_messages(&conn, acc, folder, &[mk(1, "<a@x>")]).unwrap();
+        let (a, fp) = thread_summary_key(&conn, "t1").unwrap().unwrap();
+        save_thread_summary(&conn, a, "t1", &fp, "Summary one", "openai", Some("m")).unwrap();
+        assert_eq!(
+            cached_thread_summary(&conn, "t1").unwrap().unwrap().summary,
+            "Summary one"
+        );
+        dao::insert_messages(&conn, acc, folder, &[mk(2, "<b@x>")]).unwrap();
+        assert!(
+            cached_thread_summary(&conn, "t1").unwrap().is_none(),
+            "new reply invalidates"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1249,8 +2190,721 @@ mod tests {
                 .as_deref(),
             Some("smtp refused")
         );
+        // Editing a failed draft resets it cleanly back to editable 'draft' state.
+        dao::update_draft(store.conn(), id, &[], &[], "Retry", "Edited").unwrap();
+        let reset = dao::draft_by_id(store.conn(), id).unwrap().unwrap();
+        assert_eq!(reset.status, "draft");
+        assert!(reset.error.is_none());
+
+        // An in-flight 'sending' draft rejects conflicting writes with Conflict (not NotFound).
+        dao::set_draft_status(store.conn(), id, "sending", None).unwrap();
+        let err = dao::update_draft(store.conn(), id, &[], &[], "x", "y").unwrap_err();
+        assert!(matches!(err, crate::store::StoreError::Conflict(_)));
+        let err_q = dao::queue_draft_for_immediate_send(store.conn(), id).unwrap_err();
+        assert!(matches!(err_q, crate::store::StoreError::Conflict(_)));
+
         dao::delete_draft(store.conn(), id).unwrap();
         assert!(dao::draft_by_id(store.conn(), id).unwrap().is_none());
         cleanup(&dek);
+    }
+
+    #[test]
+    fn search_filtered_applies_metadata_filters_without_text() {
+        let (_dir, store, account, dek) = seed("search_filters");
+        let unread = search_filtered(
+            store.conn(),
+            &SearchFilters {
+                unread_only: true,
+                ..Default::default()
+            },
+            20,
+        )
+        .unwrap();
+        assert_eq!(unread.len(), 2);
+
+        let imp_from = search_filtered(
+            store.conn(),
+            &SearchFilters {
+                from: Some("friend@"),
+                important_only: true,
+                account_id: Some(account),
+                ..Default::default()
+            },
+            20,
+        )
+        .unwrap();
+        assert_eq!(imp_from.len(), 1);
+        assert_eq!(imp_from[0].subject, "Lunch?");
+        cleanup(&dek);
+    }
+
+    #[test]
+    fn gmail_all_mail_derives_archive_and_dedups_threads_and_search() {
+        let (_dir, store, account, dek) = seed("gmail_archive");
+        let conn = store.conn();
+        let all_mail = dao::upsert_folder(
+            conn,
+            account,
+            "[Gmail]/All Mail",
+            Some("all"),
+            &dao::FolderUpsert {
+                uidvalidity: 99,
+                uidnext: 100,
+                highestmodseq: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let sent = dao::upsert_folder(
+            conn,
+            account,
+            "[Gmail]/Sent Mail",
+            Some("sent"),
+            &dao::FolderUpsert {
+                uidvalidity: 98,
+                uidnext: 100,
+                highestmodseq: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let junk = dao::upsert_folder(
+            conn,
+            account,
+            "[Gmail]/Spam",
+            Some("junk"),
+            &dao::FolderUpsert {
+                uidvalidity: 97,
+                uidnext: 100,
+                highestmodseq: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+        let inbox_id: i64 = conn
+            .query_row(
+                "SELECT id FROM folders WHERE account_id = ?1 AND role = 'inbox'",
+                [account],
+                |r| r.get(0),
+            )
+            .unwrap();
+        dao::insert_messages(
+            conn,
+            account,
+            inbox_id,
+            &[
+                dao::NewMessage {
+                    uid: 50,
+                    message_id: Some("<lunch1@x>".into()),
+                    thrid: Some("t-lunch".into()),
+                    subject: Some("Lunch?".into()),
+                    date_recv: Some(1_000),
+                    ..Default::default()
+                },
+                dao::NewMessage {
+                    uid: 51,
+                    message_id: Some("<lunch2@x>".into()),
+                    thrid: Some("t-lunch".into()),
+                    subject: Some("Re: Lunch?".into()),
+                    date_recv: Some(2_000),
+                    ..Default::default()
+                },
+            ],
+        )
+        .unwrap();
+
+        // 1) Mirror of inbox <lunch1@x> inside [Gmail]/All Mail (active inbox, NOT archived)
+        // 2) Purely archived received email <arch@x> inside [Gmail]/All Mail
+        // 3) Standalone sent email <onlysent@x> in BOTH Sent and All Mail (stays Sent, NOT Archive)
+        dao::insert_messages(
+            conn,
+            account,
+            all_mail.id,
+            &[
+                dao::NewMessage {
+                    uid: 10,
+                    message_id: Some("<lunch1@x>".into()),
+                    thrid: Some("t-lunch".into()),
+                    subject: Some("Lunch?".into()),
+                    date_recv: Some(1_000),
+                    ..Default::default()
+                },
+                dao::NewMessage {
+                    uid: 11,
+                    message_id: Some("<arch@x>".into()),
+                    thrid: Some("t-arch".into()),
+                    subject: Some("Archived contract".into()),
+                    from: Some(vec![Addr {
+                        name: None,
+                        email: "legal@partner.example".into(),
+                    }]),
+                    date_recv: Some(3_000),
+                    ..Default::default()
+                },
+                dao::NewMessage {
+                    uid: 12,
+                    message_id: Some("<onlysent@x>".into()),
+                    thrid: Some("t-sent".into()),
+                    subject: Some("Outbound pitch".into()),
+                    date_recv: Some(4_000),
+                    ..Default::default()
+                },
+            ],
+        )
+        .unwrap();
+        dao::insert_messages(
+            conn,
+            account,
+            sent.id,
+            &[dao::NewMessage {
+                uid: 1,
+                message_id: Some("<onlysent@x>".into()),
+                thrid: Some("t-sent".into()),
+                subject: Some("Outbound pitch".into()),
+                date_recv: Some(4_000),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        dao::insert_messages(
+            conn,
+            account,
+            junk.id,
+            &[dao::NewMessage {
+                uid: 1,
+                message_id: Some("<spam@x>".into()),
+                thrid: Some("t-spam".into()),
+                subject: Some("Hidden spam pitch".into()),
+                flags: vec!["\\Seen".into()],
+                date_recv: Some(5_000),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+
+        let archive_rows = thread_list_in_folder(
+            conn,
+            Scope::Unified,
+            FolderFilter::Archive,
+            ImportanceFilter::All,
+            50,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            archive_rows.len(),
+            1,
+            "only <arch@x> is archived: {archive_rows:?}"
+        );
+        assert_eq!(archive_rows[0].thrid, "t-arch");
+
+        // thread_messages_for_view deduplicates <lunch1@x> across INBOX + All Mail.
+        let lunch_msgs =
+            thread_messages_for_view(conn, "t-lunch", Some(FolderFilter::Inbox)).unwrap();
+        assert_eq!(
+            lunch_msgs.len(),
+            2,
+            "t-lunch has <lunch1@x> (deduped) + <lunch2@x>"
+        );
+
+        // Search scopes: #in:email excludes junk, #in:all includes junk & dedups copies, #in:spam finds junk.
+        let email_hits = search_filtered(
+            conn,
+            &SearchFilters {
+                query: "pitch",
+                folder_role: Some("email"),
+                ..Default::default()
+            },
+            20,
+        )
+        .unwrap();
+        assert_eq!(email_hits.len(), 1);
+        assert_eq!(email_hits[0].folder_role.as_deref(), Some("sent"));
+
+        let all_hits = search_filtered(
+            conn,
+            &SearchFilters {
+                query: "pitch",
+                folder_role: Some("all"),
+                ..Default::default()
+            },
+            20,
+        )
+        .unwrap();
+        assert_eq!(all_hits.len(), 2);
+
+        let spam_hits = search_filtered(
+            conn,
+            &SearchFilters {
+                folder_role: Some("spam"),
+                ..Default::default()
+            },
+            20,
+        )
+        .unwrap();
+        assert_eq!(spam_hits.len(), 1);
+        assert_eq!(spam_hits[0].folder_role.as_deref(), Some("junk"));
+
+        // Confirm message_in_hidden_folder protects Spam from MCP (FR-27).
+        assert!(message_in_hidden_folder(conn, spam_hits[0].message_id).unwrap());
+
+        cleanup(&dek);
+    }
+
+    #[test]
+    fn thread_messages_returns_message_id_and_cc_and_thread_list_returns_muted() {
+        let (_dir, store, account, dek) = seed("a1_msg_id_cc");
+        let conn = store.conn();
+        let archive_folder = dao::upsert_folder(
+            conn,
+            account,
+            "Archive",
+            Some("archive"),
+            &dao::FolderUpsert {
+                uidvalidity: 1,
+                uidnext: 1,
+                highestmodseq: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        dao::insert_messages(
+            conn,
+            account,
+            archive_folder.id,
+            &[dao::NewMessage {
+                uid: 1,
+                message_id: Some("<msg-a1@example.com>".into()),
+                thrid: Some("t-a1".into()),
+                subject: Some("Phase A1".into()),
+                from: Some(vec![Addr {
+                    name: Some("Alice".into()),
+                    email: "alice@example.com".into(),
+                }]),
+                cc: Some(vec![Addr {
+                    name: Some("Bob".into()),
+                    email: "bob@example.com".into(),
+                }]),
+                date_recv: Some(2_000),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+
+        let msgs = thread_messages(conn, "t-a1").unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].message_id.as_deref(), Some("<msg-a1@example.com>"));
+        assert_eq!(msgs[0].cc.len(), 1);
+        assert_eq!(msgs[0].cc[0].email, "bob@example.com");
+
+        let view_msgs =
+            thread_messages_for_view(conn, "t-a1", Some(FolderFilter::Archive)).unwrap();
+        assert_eq!(view_msgs.len(), 1);
+        assert_eq!(
+            view_msgs[0].message_id.as_deref(),
+            Some("<msg-a1@example.com>")
+        );
+        assert_eq!(view_msgs[0].cc[0].email, "bob@example.com");
+
+        set_thread_muted(conn, "t-a1", true).unwrap();
+        let arch = thread_list_in_folder(
+            conn,
+            Scope::Unified,
+            FolderFilter::Archive,
+            ImportanceFilter::All,
+            50,
+            0,
+        )
+        .unwrap();
+        assert_eq!(arch.len(), 1);
+        assert!(arch[0].muted);
+
+        cleanup(&dek);
+    }
+
+    #[test]
+    fn thread_list_cte_matches_legacy_sql_and_avoids_full_table_scan_on_sort() {
+        let (_dir, store, acc, _dek) = seed("b5_cte_parity");
+        let conn = store.conn();
+        let inbox_id: i64 = conn
+            .query_row(
+                "SELECT id FROM folders WHERE account_id = ?1 AND role = 'inbox'",
+                [acc],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let sent_folder = dao::upsert_folder(
+            conn,
+            acc,
+            "Sent",
+            Some("sent"),
+            &dao::FolderUpsert {
+                uidvalidity: 1,
+                uidnext: 1,
+                highestmodseq: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+        dao::insert_messages(
+            conn,
+            acc,
+            inbox_id,
+            &[
+                dao::NewMessage {
+                    uid: 1,
+                    message_id: Some("<p1@x>".into()),
+                    thrid: Some("tp-1".into()),
+                    subject: Some("First".into()),
+                    date_recv: Some(1_000),
+                    flags: vec![],
+                    importance: Some("important".into()),
+                    ..Default::default()
+                },
+                dao::NewMessage {
+                    uid: 2,
+                    message_id: Some("<p2@x>".into()),
+                    thrid: Some("tp-1".into()),
+                    subject: Some("Re: First".into()),
+                    date_recv: Some(3_000),
+                    flags: vec!["\\Seen".into()],
+                    importance: Some("important".into()),
+                    ..Default::default()
+                },
+                dao::NewMessage {
+                    uid: 3,
+                    message_id: Some("<p3@x>".into()),
+                    thrid: Some("tp-2".into()),
+                    subject: Some("Second".into()),
+                    date_recv: Some(2_000),
+                    flags: vec![],
+                    importance: Some("other".into()),
+                    ..Default::default()
+                },
+            ],
+        )
+        .unwrap();
+        dao::insert_messages(
+            conn,
+            acc,
+            sent_folder.id,
+            &[dao::NewMessage {
+                uid: 1,
+                message_id: Some("<p4@x>".into()),
+                thrid: Some("tp-1".into()),
+                subject: Some("Re: First".into()),
+                date_recv: Some(2_500),
+                flags: vec!["\\Seen".into()],
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+
+        // Compare CTE thread_list_in_folder against legacy correlated SQL across filters.
+        let cte_all = thread_list_in_folder(
+            conn,
+            Scope::Unified,
+            FolderFilter::Inbox,
+            ImportanceFilter::All,
+            50,
+            0,
+        )
+        .unwrap();
+        let legacy_all: Vec<(String, i64, i64, i64)> = conn
+            .prepare(
+                "SELECT m.thrid,
+                        (SELECT COUNT(DISTINCT COALESCE(NULLIF(x.x_gm_msgid, ''), NULLIF(x.message_id, ''), CAST(x.id AS TEXT)))
+                         FROM messages x JOIN folders xf ON xf.id = x.folder_id
+                         WHERE x.thrid = m.thrid AND COALESCE(xf.role, '') NOT IN ('junk', 'trash')),
+                        (SELECT COALESCE(SUM(x.unread), 0)
+                         FROM messages x JOIN folders xf ON xf.id = x.folder_id
+                         WHERE x.thrid = m.thrid AND COALESCE(xf.role, '') NOT IN ('junk', 'trash')
+                           AND x.id IN (
+                             SELECT MIN(x2.id) FROM messages x2 JOIN folders xf2 ON xf2.id = x2.folder_id
+                             WHERE x2.thrid = m.thrid AND COALESCE(xf2.role, '') NOT IN ('junk', 'trash')
+                             GROUP BY COALESCE(NULLIF(x2.x_gm_msgid, ''), NULLIF(x2.message_id, ''), CAST(x2.id AS TEXT))
+                           )),
+                        COALESCE(m.date_recv, m.date_sent, 0) AS sort_date
+                 FROM messages m JOIN folders f ON f.id = m.folder_id
+                 WHERE m.thrid IS NOT NULL AND f.role = 'inbox'
+                   AND COALESCE(m.date_recv, m.date_sent, 0) = (
+                     SELECT MAX(COALESCE(x.date_recv, x.date_sent, 0))
+                     FROM messages x JOIN folders xf ON xf.id = x.folder_id
+                     WHERE x.thrid = m.thrid AND xf.role = 'inbox'
+                   )
+                 ORDER BY sort_date DESC",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+
+        let cte_tuples: Vec<(String, i64, i64, i64)> = cte_all
+            .iter()
+            .map(|r| (r.thrid.clone(), r.msg_count, r.unread_count, r.last_date))
+            .collect();
+        assert_eq!(cte_tuples, legacy_all);
+
+        let cte_imp = thread_list_in_folder(
+            conn,
+            Scope::Unified,
+            FolderFilter::Inbox,
+            ImportanceFilter::Important,
+            50,
+            0,
+        )
+        .unwrap();
+        assert_eq!(cte_imp.len(), 1);
+        assert_eq!(cte_imp[0].thrid, "tp-1");
+
+        let plan: Vec<String> = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT m.thrid, COALESCE(m.date_recv, m.date_sent, 0) AS sort_date
+                 FROM messages m
+                 WHERE m.folder_id = ?1
+                 ORDER BY COALESCE(m.date_recv, m.date_sent, 0) DESC
+                 LIMIT 50",
+            )
+            .unwrap()
+            .query_map([inbox_id], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let joined = plan.join(" | ");
+        assert!(
+            joined.contains("idx_messages_folder_sort"),
+            "expected idx_messages_folder_sort in EXPLAIN: {joined}"
+        );
+        assert!(
+            !joined.contains("TEMP B-TREE"),
+            "unexpected TEMP B-TREE in EXPLAIN: {joined}"
+        );
+    }
+
+    #[test]
+    fn snooze_hides_from_inbox_shows_in_snoozed_and_wakes_on_reply() {
+        let (_dir, store, acc, _dek) = seed("snooze_q");
+        let conn = store.conn();
+        let inbox_id: i64 = conn
+            .query_row(
+                "SELECT id FROM folders WHERE account_id = ?1 AND role = 'inbox'",
+                [acc],
+                |r| r.get(0),
+            )
+            .unwrap();
+        dao::insert_messages(
+            conn,
+            acc,
+            inbox_id,
+            &[NewMessage {
+                uid: 100,
+                message_id: Some("<sn1@x>".into()),
+                thrid: Some("t-sn-q".into()),
+                subject: Some("Snoozable".into()),
+                date_recv: Some(10_000),
+                flags: vec!["\\Seen".into()],
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+
+        let future = dao::now_ms() + 3_600_000;
+        dao::set_snooze(conn, "t-sn-q", future, true).unwrap();
+
+        let inbox_rows = thread_list_in_folder(
+            conn,
+            Scope::Unified,
+            FolderFilter::Inbox,
+            ImportanceFilter::All,
+            50,
+            0,
+        )
+        .unwrap();
+        assert!(!inbox_rows.iter().any(|r| r.thrid == "t-sn-q"));
+
+        let snoozed_rows = thread_list_in_folder(
+            conn,
+            Scope::Unified,
+            FolderFilter::Snoozed,
+            ImportanceFilter::All,
+            50,
+            0,
+        )
+        .unwrap();
+        assert_eq!(snoozed_rows.len(), 1);
+        assert_eq!(snoozed_rows[0].thrid, "t-sn-q");
+        assert_eq!(snoozed_rows[0].snoozed_until, Some(future));
+
+        // Simulate incoming reply waking it early when snooze_return_on_reply=1.
+        dao::insert_messages(
+            conn,
+            acc,
+            inbox_id,
+            &[NewMessage {
+                uid: 101,
+                message_id: Some("<sn2@x>".into()),
+                thrid: Some("t-sn-q".into()),
+                subject: Some("Re: Snoozable".into()),
+                date_recv: Some(20_000),
+                flags: vec![],
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        let reply_id = dao::message_id_by_uid(conn, inbox_id, 101)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            dao::clear_snooze_on_reply_for_messages(conn, acc, &[reply_id]).unwrap(),
+            1
+        );
+
+        let woken_inbox = thread_list_in_folder(
+            conn,
+            Scope::Unified,
+            FolderFilter::Inbox,
+            ImportanceFilter::All,
+            50,
+            0,
+        )
+        .unwrap();
+        let woken = woken_inbox.iter().find(|r| r.thrid == "t-sn-q").unwrap();
+        assert!(woken.returned_from_snooze);
+        assert!(woken.snoozed_until.is_none());
+
+        dao::dismiss_snooze_chip(conn, "t-sn-q").unwrap();
+        let cleared = thread_list_in_folder(
+            conn,
+            Scope::Unified,
+            FolderFilter::Inbox,
+            ImportanceFilter::All,
+            50,
+            0,
+        )
+        .unwrap();
+        assert!(
+            !cleared
+                .iter()
+                .find(|r| r.thrid == "t-sn-q")
+                .unwrap()
+                .returned_from_snooze
+        );
+    }
+
+    #[test]
+    fn gmail_all_mail_archive_predicate_excludes_inbox_sent_and_keeps_archived() {
+        let (_dir, store, acc, _dek) = seed("gmail_archive_q");
+        let conn = store.conn();
+        let fopts = dao::FolderUpsert {
+            uidvalidity: 1,
+            uidnext: 100,
+            highestmodseq: None,
+        };
+        let inbox = dao::upsert_folder(conn, acc, "INBOX", Some("inbox"), &fopts)
+            .unwrap()
+            .unwrap()
+            .id;
+        let sent = dao::upsert_folder(conn, acc, "[Gmail]/Sent Mail", Some("sent"), &fopts)
+            .unwrap()
+            .unwrap()
+            .id;
+        let all = dao::upsert_folder(conn, acc, "[Gmail]/All Mail", Some("all"), &fopts)
+            .unwrap()
+            .unwrap()
+            .id;
+
+        // Clear any messages seeded by `seed(...)` so counts reflect only this scenario.
+        conn.execute("DELETE FROM messages WHERE account_id = ?1", [acc])
+            .unwrap();
+
+        // Thread 1: exists in both INBOX and All Mail -> must NOT count as Archive.
+        // Message 2: exists in Sent and All Mail (different thread) -> must NOT count as Archive.
+        // Thread 3: exists ONLY in All Mail -> MUST count as Archive.
+        dao::insert_messages(
+            conn,
+            acc,
+            inbox,
+            &[NewMessage {
+                uid: 1,
+                message_id: Some("<in@x>".into()),
+                thrid: Some("t-in".into()),
+                subject: Some("In Inbox".into()),
+                date_recv: Some(1_000),
+                flags: vec![],
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        dao::insert_messages(
+            conn,
+            acc,
+            sent,
+            &[NewMessage {
+                uid: 2,
+                message_id: Some("<sent@x>".into()),
+                thrid: Some("t-sent".into()),
+                subject: Some("Sent".into()),
+                date_recv: Some(2_000),
+                flags: vec!["\\Seen".into()],
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        dao::insert_messages(
+            conn,
+            acc,
+            all,
+            &[
+                NewMessage {
+                    uid: 10,
+                    message_id: Some("<in@x>".into()),
+                    thrid: Some("t-in".into()),
+                    subject: Some("In Inbox".into()),
+                    date_recv: Some(1_000),
+                    flags: vec![],
+                    ..Default::default()
+                },
+                NewMessage {
+                    uid: 11,
+                    message_id: Some("<sent@x>".into()),
+                    thrid: Some("t-sent".into()),
+                    subject: Some("Sent".into()),
+                    date_recv: Some(2_000),
+                    flags: vec!["\\Seen".into()],
+                    ..Default::default()
+                },
+                NewMessage {
+                    uid: 12,
+                    message_id: Some("<arch@x>".into()),
+                    thrid: Some("t-arch".into()),
+                    subject: Some("Archived Only".into()),
+                    date_recv: Some(3_000),
+                    flags: vec![],
+                    ..Default::default()
+                },
+            ],
+        )
+        .unwrap();
+
+        let counts = folder_counts(conn, Some(acc)).unwrap();
+        let arch_count = counts.iter().find(|c| c.role == "archive").unwrap();
+        assert_eq!(arch_count.total, 1);
+        assert_eq!(arch_count.unread, 1);
+
+        let arch_threads = thread_list_in_folder(
+            conn,
+            Scope::Account(acc),
+            FolderFilter::Archive,
+            ImportanceFilter::All,
+            50,
+            0,
+        )
+        .unwrap();
+        assert_eq!(arch_threads.len(), 1);
+        assert_eq!(arch_threads[0].thrid, "t-arch");
     }
 }

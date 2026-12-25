@@ -63,12 +63,29 @@ pub struct FetchedMeta {
     pub headers: BTreeMap<String, String>,
     /// X-GM-THRID when the server provides one (D-010 short-circuit).
     pub thrid: Option<String>,
+    /// X-GM-MSGID when the server provides one (Gmail multi-folder dedup, B-5).
+    pub x_gm_msgid: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct BodyData {
     pub text: Option<String>,
     pub html: Option<String>,
+    /// `Message-ID` of the fetched message: the sync engine refuses to store
+    /// a body whose id differs from the row it was fetched for (RC-7 guard).
+    pub message_id: Option<String>,
+    /// `cid:`-referenced inline images (bounded; spec §8 render v3).
+    pub inline_parts: Vec<InlinePart>,
+    /// `text/calendar` parts and `.ics` attachments (FR-38 invites).
+    pub calendars: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct InlinePart {
+    /// Content-ID without the angle brackets.
+    pub cid: String,
+    pub mime: String,
+    pub data: Vec<u8>,
 }
 
 /// One IDLE wait's worth of server activity (spec §4.4 steady state).
@@ -114,6 +131,11 @@ pub trait MailTransport {
     /// `UID SEARCH <field> "<needle>"` — the server-side search toggle (FR-9
     /// completion). Matching is the server's (substring, case-insensitive).
     fn uid_search(&mut self, field: SearchField, needle: &str) -> TransportResult<Vec<u32>>;
+    /// `STATUS <mailbox> (MESSAGES UNSEEN)` — returns `(messages, unseen)`.
+    fn status_unseen(&mut self, mailbox: &str) -> TransportResult<(u32, u32)> {
+        let _ = mailbox;
+        Ok((0, 0))
+    }
 }
 
 /// Which header/body the server-side SEARCH runs against (FR-9).
