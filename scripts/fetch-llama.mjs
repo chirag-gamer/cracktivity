@@ -33,8 +33,9 @@ await pipeline(res.body, createWriteStream(tmpZip));
 
 const stage = path.join(RES, "llama-stage");
 await rm(stage, { recursive: true, force: true });
+await mkdir(stage, { recursive: true });
 execSync(
-  `powershell -NoProfile -Command "Expand-Archive -Force '${tmpZip}' '${stage}'"`,
+  `powershell -NoProfile -Command "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('${tmpZip}', '${stage}')"`,
   { stdio: "inherit" },
 );
 // The zip may nest files under a top-level folder — locate the root that
