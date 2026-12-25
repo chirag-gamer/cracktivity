@@ -98,6 +98,58 @@ tone and language. Never invent facts."
     ]
 }
 
+/// Builds a fresh email composition request (no prior thread needed, FR-22):
+/// generates an editable plain-text email body from the user's instruction.
+pub fn compose_draft_messages(
+    instruction: &str,
+    subject: &str,
+    recipient: &str,
+    current_body: &str,
+    my_address: &str,
+) -> Vec<Msg> {
+    let mut prompt = String::new();
+    if !recipient.trim().is_empty() {
+        prompt.push_str(&format!("To: {}\n", recipient.trim()));
+    }
+    if !subject.trim().is_empty() {
+        prompt.push_str(&format!("Subject: {}\n", subject.trim()));
+    }
+    if !current_body.trim().is_empty() {
+        prompt.push_str(&format!(
+            "Current draft notes:\n{}\n\n",
+            current_body.trim()
+        ));
+    }
+    prompt.push_str(&format!(
+        "Instruction: {}\n\nWrite the email body now.",
+        instruction.trim()
+    ));
+    vec![
+        Msg::system(format!(
+            "You compose clear, natural emails for {my_address}. Write ONLY the email body in plain text (no Subject: header line). Keep it concise and accurate; never invent facts."
+        )),
+        Msg::user(prompt),
+    ]
+}
+
+/// Rewrites existing composer draft text according to a mode (`shorter`,
+/// `formal`, `friendlier`, `fix_grammar`, or `polish`).
+pub fn rewrite_text_messages(text: &str, mode: &str, my_address: &str) -> Vec<Msg> {
+    let directive = match mode.trim().to_ascii_lowercase().as_str() {
+        "shorter" => "Make this email draft noticeably shorter and tighter while preserving all key facts.",
+        "formal" => "Rewrite this email draft in a clear, polite, professional tone.",
+        "friendly" | "friendlier" => "Rewrite this email draft in a warm, friendly, natural tone.",
+        "grammar" | "fix_grammar" => "Fix spelling, grammar, and punctuation errors in this email draft without changing its meaning or tone.",
+        _ => "Polish and improve clarity of this email draft while keeping the author's voice.",
+    };
+    vec![
+        Msg::system(format!(
+            "You edit email drafts for {my_address}. Return ONLY the rewritten email body in plain text, with no commentary or quotes."
+        )),
+        Msg::user(format!("{directive}\n\nDraft:\n{}", text.trim())),
+    ]
+}
+
 fn split_into_chunks(text: &str, max_chars: usize) -> Vec<String> {
     let mut chunks = Vec::new();
     let mut current = String::new();
@@ -165,5 +217,25 @@ mod tests {
         assert!(msgs[0].content.contains("me@x.com"));
         assert!(msgs[1].content.contains("polite nudge"));
         assert!(msgs[1].content.contains("we discussed the deadline"));
+    }
+
+    #[test]
+    fn compose_and_rewrite_prompts_work_without_thread() {
+        let compose = compose_draft_messages(
+            "ask for Thursday availability",
+            "Coffee catchup",
+            "alex@example.com",
+            "",
+            "me@example.com",
+        );
+        assert_eq!(compose.len(), 2);
+        assert!(compose[0].content.contains("me@example.com"));
+        assert!(compose[1].content.contains("alex@example.com"));
+        assert!(compose[1].content.contains("ask for Thursday availability"));
+
+        let rewrite = rewrite_text_messages("hey pls check this asap", "formal", "me@example.com");
+        assert_eq!(rewrite.len(), 2);
+        assert!(rewrite[1].content.contains("professional tone"));
+        assert!(rewrite[1].content.contains("hey pls check this asap"));
     }
 }

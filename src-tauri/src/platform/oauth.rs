@@ -31,10 +31,12 @@ use url::Url;
 
 #[derive(Debug, thiserror::Error)]
 pub enum OAuthError {
-    #[error("Outlook OAuth is not configured: set OUTLOOK_CLIENT_ID in src/platform/oauth.rs to the project's Entra app registration id")]
+    #[error("OAuth client id is not configured for this provider")]
     ClientIdMissing,
     #[error("authorization was rejected or timed out")]
     FlowCancelled,
+    #[error("sign-in expired or revoked: {0}")]
+    ReauthRequired(String),
     #[error("token exchange failed: {0}")]
     Exchange(String),
     #[error("io error: {0}")]
@@ -43,20 +45,123 @@ pub enum OAuthError {
     Random(#[from] getrandom::Error),
 }
 
+impl OAuthError {
+    pub fn is_reauth_required(&self) -> bool {
+        matches!(self, Self::ReauthRequired(_))
+    }
+}
+
 /// The Entra app registration's client id, owned by the cracktivity project
-/// (spec §5). A client id is public data, not a secret; it must still exist
-/// for the flow to run. Until the registration is created and its id pasted
-/// here, every Outlook OAuth attempt fails with a clear, actionable error.
+/// (spec §5). Can also be supplied via `CRACKTIVITY_OUTLOOK_CLIENT_ID`.
 pub const OUTLOOK_CLIENT_ID: &str = "";
+/// Optional built-in Google Desktop OAuth client id; users can also provide a
+/// Desktop client via `CRACKTIVITY_GOOGLE_CLIENT_ID` or in Add Account.
+pub const GOOGLE_CLIENT_ID: &str = "";
 
 /// Auth scope set for IMAP + SMTP + offline refresh (verified, see module
 /// docs). One string, space-separated, exactly as the authorize URL wants.
 pub const SCOPES: &str =
-    "offline_access https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send";
+    "offline_access openid email https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send";
+pub const GOOGLE_SCOPES: &str = "openid email https://mail.google.com/";
 
 pub(crate) const AUTHORIZE_URL: &str =
     "https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize";
 pub(crate) const TOKEN_URL: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token";
+pub(crate) const GOOGLE_AUTHORIZE_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
+pub(crate) const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct StoredOAuthSecret {
+    pub refresh_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+}
+
+pub fn encode_stored_oauth(
+    refresh_token: &str,
+    client_id: Option<&str>,
+    client_secret: Option<&str>,
+) -> String {
+    let cid = client_id.map(str::trim).filter(|s| !s.is_empty());
+    let csec = client_secret.map(str::trim).filter(|s| !s.is_empty());
+    if cid.is_none() && csec.is_none() {
+        return refresh_token.to_string();
+    }
+    serde_json::to_string(&StoredOAuthSecret {
+        refresh_token: refresh_token.to_string(),
+        client_id: cid.map(String::from),
+        client_secret: csec.map(String::from),
+    })
+    .unwrap_or_else(|_| refresh_token.to_string())
+}
+
+pub fn decode_stored_oauth(raw: &str) -> StoredOAuthSecret {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        if let Ok(parsed) = serde_json::from_str::<StoredOAuthSecret>(trimmed) {
+            if !parsed.refresh_token.is_empty() {
+                return parsed;
+            }
+        }
+    }
+    StoredOAuthSecret {
+        refresh_token: raw.to_string(),
+        client_id: None,
+        client_secret: None,
+    }
+}
+
+pub fn resolve_outlook_client(override_id: Option<&str>) -> Option<String> {
+    if let Some(id) = override_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(id.to_string());
+    }
+    if let Ok(id) = std::env::var("CRACKTIVITY_OUTLOOK_CLIENT_ID") {
+        if !id.trim().is_empty() {
+            return Some(id.trim().to_string());
+        }
+    }
+    if let Some(id) = option_env!("CRACKTIVITY_OUTLOOK_CLIENT_ID").filter(|s| !s.trim().is_empty())
+    {
+        return Some(id.trim().to_string());
+    }
+    (!OUTLOOK_CLIENT_ID.trim().is_empty()).then(|| OUTLOOK_CLIENT_ID.trim().to_string())
+}
+
+pub fn resolve_google_client(
+    override_id: Option<&str>,
+    override_secret: Option<&str>,
+) -> Option<(String, Option<String>)> {
+    let secret = override_secret
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            std::env::var("CRACKTIVITY_GOOGLE_CLIENT_SECRET")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            option_env!("CRACKTIVITY_GOOGLE_CLIENT_SECRET")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        });
+    if let Some(id) = override_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some((id.to_string(), secret));
+    }
+    if let Ok(id) = std::env::var("CRACKTIVITY_GOOGLE_CLIENT_ID") {
+        if !id.trim().is_empty() {
+            return Some((id.trim().to_string(), secret));
+        }
+    }
+    if let Some(id) = option_env!("CRACKTIVITY_GOOGLE_CLIENT_ID").filter(|s| !s.trim().is_empty()) {
+        return Some((id.trim().to_string(), secret));
+    }
+    (!GOOGLE_CLIENT_ID.trim().is_empty()).then(|| (GOOGLE_CLIENT_ID.trim().to_string(), secret))
+}
 
 #[derive(Debug)]
 pub struct OAuthTokens {
@@ -64,6 +169,8 @@ pub struct OAuthTokens {
     pub refresh_token: SecretString,
     /// Seconds until `access_token` expires (server-reported).
     pub expires_in: u64,
+    /// Optional email claim decoded locally from the OIDC `id_token` JWT.
+    pub email: Option<String>,
 }
 
 /// The loopback server for one authorization attempt. Binds
@@ -99,59 +206,84 @@ impl Loopback {
         expected_state: &str,
     ) -> Result<String, OAuthError> {
         // Non-blocking accept polled against the deadline: TcpListener has
-        // no accept timeout, and a 50 ms poll costs nothing.
+        // no accept timeout, and a 50 ms poll costs nothing. Browsers may fetch
+        // /favicon.ico first, so keep looping until we see a callback request
+        // or the deadline expires.
         self.listener.set_nonblocking(true)?;
         let deadline = std::time::Instant::now() + timeout;
-        let (mut stream, _) = loop {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                return Err(OAuthError::FlowCancelled);
-            }
-            match self.listener.accept() {
-                Ok(pair) => break pair,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(50));
+        loop {
+            let (mut stream, _) = loop {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(OAuthError::FlowCancelled);
                 }
-                Err(e) => return Err(e.into()),
-            }
-        };
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                match self.listener.accept() {
+                    Ok(pair) => break pair,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
 
-        // One request is all a redirect produces; read until the header
-        // block ends (browsers close or the body is empty for GET).
-        let mut buf = vec![0u8; 8192];
-        let mut raw = String::new();
-        while let Ok(n) = stream.read(&mut buf) {
-            if n == 0 {
-                break;
+            let mut buf = vec![0u8; 8192];
+            let mut raw = String::new();
+            while let Ok(n) = stream.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                raw.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if raw.contains("\r\n\r\n") || raw.len() > 16 * 1024 {
+                    break;
+                }
             }
-            raw.push_str(&String::from_utf8_lossy(&buf[..n]));
-            if raw.contains("\r\n\r\n") || raw.len() > 16 * 1024 {
-                break;
+
+            let path = request_target(&raw).unwrap_or("");
+            if path == "/favicon.ico"
+                || (!path.contains('?') && extract_query_param(&raw, "code").is_none())
+            {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                continue;
             }
+
+            if let Some(err) = extract_query_param(&raw, "error").filter(|e| !e.is_empty()) {
+                let page = "<html><body><p>cracktivity sign-in failed or was cancelled. You can close this tab.</p></body></html>";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    page.len(),
+                    page
+                );
+                let _ = stream.write_all(response.as_bytes());
+                return Err(OAuthError::Exchange(format!("authorization denied: {err}")));
+            }
+
+            let result = extract_query_param(&raw, "code")
+                .filter(|c| !c.is_empty())
+                .filter(|_| {
+                    extract_query_param(&raw, "state")
+                        .is_some_and(|s| constant_time_eq(&s, expected_state))
+                })
+                .ok_or(OAuthError::FlowCancelled);
+            let page = match &result {
+                Ok(_) => "<html><body><p>cracktivity is signed in. You can close this tab.</p></body></html>",
+                Err(_) => "<html><body><p>cracktivity sign-in failed or was cancelled. You can close this tab.</p></body></html>",
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                page.len(),
+                page
+            );
+            let _ = stream.write_all(response.as_bytes());
+            return result;
         }
-
-        let result = extract_query_param(&raw, "code")
-            .filter(|c| !c.is_empty())
-            .filter(|_| {
-                // State mismatch (or absence) means this redirect does not
-                // belong to the attempt that generated the authorize URL.
-                extract_query_param(&raw, "state")
-                    .is_some_and(|s| constant_time_eq(&s, expected_state))
-            })
-            .ok_or(OAuthError::FlowCancelled);
-        let page = match &result {
-            Ok(_) => "<html><body><p>cracktivity is signed in. You can close this tab.</p></body></html>",
-            Err(_) => "<html><body><p>cracktivity sign-in failed or was cancelled. You can close this tab.</p></body></html>",
-        };
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            page.len(),
-            page
-        );
-        let _ = stream.write_all(response.as_bytes());
-        result
     }
+}
+
+fn request_target(raw_request: &str) -> Option<&str> {
+    raw_request.lines().next()?.split_whitespace().nth(1)
 }
 
 /// Pulls one query parameter out of the request line of a raw HTTP request.
@@ -228,21 +360,46 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// The authorize URL to open in the system browser.
+/// The authorize URL to open in the system browser for Outlook.
 pub fn authorize_url(
     redirect_uri: &str,
     code_challenge: &str,
     state: &str,
 ) -> Result<String, OAuthError> {
-    if OUTLOOK_CLIENT_ID.is_empty() {
-        return Err(OAuthError::ClientIdMissing);
+    let client_id = resolve_outlook_client(None).ok_or(OAuthError::ClientIdMissing)?;
+    build_authorize_url(&client_id, redirect_uri, code_challenge, state)
+}
+
+pub fn google_authorize_url(
+    client_id: &str,
+    redirect_uri: &str,
+    code_challenge: &str,
+    state: &str,
+    login_hint: Option<&str>,
+) -> String {
+    let mut url = Url::parse(GOOGLE_AUTHORIZE_URL).expect("google authorize URL is valid");
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs
+            .append_pair("client_id", client_id)
+            .append_pair("response_type", "code")
+            .append_pair("redirect_uri", redirect_uri)
+            .append_pair("scope", GOOGLE_SCOPES)
+            .append_pair("state", state)
+            .append_pair("code_challenge", code_challenge)
+            .append_pair("code_challenge_method", "S256")
+            .append_pair("access_type", "offline")
+            .append_pair("prompt", "consent");
+        if let Some(hint) = login_hint.map(str::trim).filter(|s| !s.is_empty()) {
+            pairs.append_pair("login_hint", hint);
+        }
     }
-    build_authorize_url(OUTLOOK_CLIENT_ID, redirect_uri, code_challenge, state)
+    url.into()
 }
 
 /// Pure URL construction, split from the client-id guard so tests can pin
 /// the exact query parameters without depending on the registration.
-fn build_authorize_url(
+pub(crate) fn build_authorize_url(
     client_id: &str,
     redirect_uri: &str,
     code_challenge: &str,
@@ -261,49 +418,182 @@ fn build_authorize_url(
     Ok(url.into())
 }
 
-/// Exchanges the authorization code for the initial token pair.
+/// Outlook authorize URL via the single [`build_authorize_url`] builder, with
+/// optional `login_hint` for pre-filled sign-in / in-place re-auth (O-2/O-3).
+pub(crate) fn outlook_authorize_url(
+    client_id: &str,
+    redirect_uri: &str,
+    code_challenge: &str,
+    state: &str,
+    login_hint: Option<&str>,
+) -> Result<String, OAuthError> {
+    let base = build_authorize_url(client_id, redirect_uri, code_challenge, state)?;
+    let Some(hint) = login_hint.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(base);
+    };
+    let mut url = Url::parse(&base).map_err(|e| OAuthError::Exchange(e.to_string()))?;
+    url.query_pairs_mut().append_pair("login_hint", hint);
+    Ok(url.into())
+}
+
+/// Exchanges the Outlook authorization code for the initial token pair.
 pub fn exchange_code(
     code: &str,
     verifier: &str,
     redirect_uri: &str,
 ) -> Result<OAuthTokens, OAuthError> {
+    let client_id = resolve_outlook_client(None).ok_or(OAuthError::ClientIdMissing)?;
+    exchange_outlook_code(&client_id, code, verifier, redirect_uri)
+}
+
+pub fn exchange_outlook_code(
+    client_id: &str,
+    code: &str,
+    verifier: &str,
+    redirect_uri: &str,
+) -> Result<OAuthTokens, OAuthError> {
     let form = [
-        ("client_id", OUTLOOK_CLIENT_ID.to_string()),
+        ("client_id", client_id.to_string()),
         ("grant_type", "authorization_code".to_string()),
         ("code", code.to_string()),
         ("code_verifier", verifier.to_string()),
         ("redirect_uri", redirect_uri.to_string()),
     ];
-    parse_token_response(post_token_endpoint(&form)?)
+    parse_token_response(post_token_endpoint_url(TOKEN_URL, &form)?, true)
 }
 
-/// Refreshes an access token. Returns the NEW refresh token (rotation:
-/// Microsoft replaces the token on every use; the caller must store the
-/// replacement, discarding the old one).
-pub fn refresh(refresh_token: &SecretString) -> Result<OAuthTokens, OAuthError> {
-    if OUTLOOK_CLIENT_ID.is_empty() {
-        return Err(OAuthError::ClientIdMissing);
+pub(crate) fn google_token_form(
+    client_id: &str,
+    client_secret: Option<&str>,
+    code: &str,
+    verifier: &str,
+    redirect_uri: &str,
+) -> Vec<(&'static str, String)> {
+    let mut form = vec![
+        ("client_id", client_id.to_string()),
+        ("grant_type", "authorization_code".to_string()),
+        ("code", code.to_string()),
+        ("code_verifier", verifier.to_string()),
+        ("redirect_uri", redirect_uri.to_string()),
+    ];
+    if let Some(sec) = client_secret.map(str::trim).filter(|s| !s.is_empty()) {
+        form.push(("client_secret", sec.to_string()));
     }
+    form
+}
+
+pub fn exchange_google_code(
+    client_id: &str,
+    client_secret: Option<&str>,
+    code: &str,
+    verifier: &str,
+    redirect_uri: &str,
+) -> Result<OAuthTokens, OAuthError> {
+    let form = google_token_form(client_id, client_secret, code, verifier, redirect_uri);
+    parse_token_response(post_token_endpoint_url(GOOGLE_TOKEN_URL, &form)?, true)
+}
+
+/// Refreshes an Outlook access token. Returns the new refresh token when
+/// rotated by Microsoft.
+pub fn refresh(refresh_token: &SecretString) -> Result<OAuthTokens, OAuthError> {
+    let client_id = resolve_outlook_client(None).ok_or(OAuthError::ClientIdMissing)?;
+    refresh_outlook_with_client(&client_id, refresh_token)
+}
+
+fn refresh_outlook_with_client(
+    client_id: &str,
+    refresh_token: &SecretString,
+) -> Result<OAuthTokens, OAuthError> {
     let form = [
-        ("client_id", OUTLOOK_CLIENT_ID.to_string()),
+        ("client_id", client_id.to_string()),
         ("grant_type", "refresh_token".to_string()),
         ("refresh_token", refresh_token.expose_secret().to_string()),
         ("scope", SCOPES.to_string()),
     ];
-    parse_token_response(post_token_endpoint(&form)?)
+    let mut tokens = parse_token_response(post_token_endpoint_url(TOKEN_URL, &form)?, false)?;
+    if tokens.refresh_token.expose_secret().is_empty() {
+        tokens.refresh_token = SecretString::from(refresh_token.expose_secret().to_string());
+    }
+    Ok(tokens)
 }
 
-/// POSTs the form to the token endpoint and returns the raw JSON body.
-/// Split out from parsing so tests can cover parsing without network.
-fn post_token_endpoint(form: &[(&str, String)]) -> Result<String, OAuthError> {
-    if OUTLOOK_CLIENT_ID.is_empty() {
-        return Err(OAuthError::ClientIdMissing);
+pub fn refresh_google(
+    client_id: &str,
+    client_secret: Option<&str>,
+    refresh_token: &SecretString,
+) -> Result<OAuthTokens, OAuthError> {
+    let mut form = vec![
+        ("client_id", client_id.to_string()),
+        ("grant_type", "refresh_token".to_string()),
+        ("refresh_token", refresh_token.expose_secret().to_string()),
+    ];
+    if let Some(sec) = client_secret.map(str::trim).filter(|s| !s.is_empty()) {
+        form.push(("client_secret", sec.to_string()));
     }
-    crate::platform::netlog::record_url(TOKEN_URL);
-    let response = ureq::post(TOKEN_URL)
+    // Google omits refresh_token on refresh responses; keep the existing one.
+    let mut tokens =
+        parse_token_response(post_token_endpoint_url(GOOGLE_TOKEN_URL, &form)?, false)?;
+    if tokens.refresh_token.expose_secret().is_empty() {
+        tokens.refresh_token = SecretString::from(refresh_token.expose_secret().to_string());
+    }
+    Ok(tokens)
+}
+
+/// Refreshes OAuth access tokens for either Outlook or Gmail, decoding any
+/// stored custom client credentials and returning an updated secret string
+/// whenever the refresh token rotated.
+pub fn refresh_for_provider(
+    provider: &str,
+    raw_secret: &str,
+) -> Result<(OAuthTokens, Option<String>), OAuthError> {
+    let stored = decode_stored_oauth(raw_secret);
+    let rt = SecretString::from(stored.refresh_token.clone());
+    match provider {
+        "gmail" => {
+            let (client_id, client_secret) =
+                resolve_google_client(stored.client_id.as_deref(), stored.client_secret.as_deref())
+                    .ok_or(OAuthError::ClientIdMissing)?;
+            let tokens = refresh_google(&client_id, client_secret.as_deref(), &rt)?;
+            let rotated =
+                (tokens.refresh_token.expose_secret() != stored.refresh_token).then(|| {
+                    encode_stored_oauth(
+                        tokens.refresh_token.expose_secret(),
+                        stored.client_id.as_deref(),
+                        stored.client_secret.as_deref(),
+                    )
+                });
+            Ok((tokens, rotated))
+        }
+        _ => {
+            let client_id = resolve_outlook_client(stored.client_id.as_deref())
+                .ok_or(OAuthError::ClientIdMissing)?;
+            let tokens = refresh_outlook_with_client(&client_id, &rt)?;
+            let rotated =
+                (tokens.refresh_token.expose_secret() != stored.refresh_token).then(|| {
+                    encode_stored_oauth(
+                        tokens.refresh_token.expose_secret(),
+                        stored.client_id.as_deref(),
+                        None,
+                    )
+                });
+            Ok((tokens, rotated))
+        }
+    }
+}
+
+/// POSTs the form to a token endpoint with `http_status_as_error(false)` so
+/// RFC 6749 error JSON bodies (`error` / `error_description`) surface cleanly.
+fn post_token_endpoint_url(url: &str, form: &[(&str, String)]) -> Result<String, OAuthError> {
+    crate::platform::netlog::record_url(url);
+    let config = ureq::config::Config::builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(30)))
+        .build();
+    let agent = ureq::Agent::new_with_config(config);
+    let mut response = agent
+        .post(url)
         .send_form(form.iter().map(|(k, v)| (*k, v.as_str())))
         .map_err(|e| OAuthError::Exchange(e.to_string()))?;
-    let mut response = response;
     let body = response
         .body_mut()
         .read_to_string()
@@ -311,36 +601,67 @@ fn post_token_endpoint(form: &[(&str, String)]) -> Result<String, OAuthError> {
     Ok(body)
 }
 
-/// Minimal JSON field extraction for the flat token response (no serde
-/// struct needed; the response is a flat JSON object with string/number
-/// values, no nesting). Avoids pulling serde_json into the platform layer —
-/// it is already a workspace dependency though, so use it for correctness.
-fn parse_token_response(body: String) -> Result<OAuthTokens, OAuthError> {
+fn parse_token_response(
+    body: String,
+    require_refresh_token: bool,
+) -> Result<OAuthTokens, OAuthError> {
     let value: serde_json::Value =
         serde_json::from_str(&body).map_err(|e| OAuthError::Exchange(format!("bad JSON: {e}")))?;
     let get = |key: &str| value.get(key).and_then(|v| v.as_str()).map(String::from);
     let access = get("access_token").ok_or_else(|| {
-        // Error responses carry `error` + `error_description`.
-        OAuthError::Exchange(
-            value
-                .get("error_description")
-                .and_then(|v| v.as_str())
-                .unwrap_or("response missing access_token")
-                .to_string(),
-        )
+        let code = get("error").unwrap_or_default();
+        let desc = get("error_description");
+        let msg = desc
+            .clone()
+            .or_else(|| (!code.is_empty()).then_some(code.clone()))
+            .unwrap_or_else(|| "response missing access_token".to_string());
+        let lower_code = code.to_ascii_lowercase();
+        let lower_msg = msg.to_ascii_lowercase();
+        if matches!(
+            lower_code.as_str(),
+            "invalid_grant" | "invalid_token" | "unauthorized_client"
+        ) || lower_msg.contains("aadsts50173")
+            || lower_msg.contains("aadsts70000")
+            || lower_msg.contains("expired or revoked")
+        {
+            OAuthError::ReauthRequired(msg)
+        } else {
+            OAuthError::Exchange(msg)
+        }
     })?;
-    let refresh = get("refresh_token").ok_or_else(|| {
-        OAuthError::Exchange("response missing refresh_token (offline_access not granted?)".into())
-    })?;
+    let refresh = match get("refresh_token") {
+        Some(rt) => rt,
+        None if !require_refresh_token => String::new(),
+        None => {
+            return Err(OAuthError::Exchange(
+                "response missing refresh_token (offline_access not granted?)".into(),
+            ));
+        }
+    };
     let expires_in = value
         .get("expires_in")
         .and_then(|v| v.as_u64())
         .unwrap_or(3600);
+    let email = get("id_token").and_then(|jwt| decode_jwt_email(&jwt));
     Ok(OAuthTokens {
         access_token: SecretString::from(access),
         refresh_token: SecretString::from(refresh),
         expires_in,
+        email,
     })
+}
+
+fn decode_jwt_email(jwt: &str) -> Option<String> {
+    let payload = jwt.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    claims
+        .get("email")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 #[cfg(test)]
@@ -495,17 +816,114 @@ mod tests {
             r#"{"token_type":"Bearer","scope":"offline_access IMAP.AccessAsUser.All",
                 "expires_in":3599,"access_token":"AT","refresh_token":"RT"}"#
                 .to_string(),
+            true,
         )
         .unwrap();
         assert_eq!(ok.expires_in, 3599);
         assert_eq!(ok.access_token.expose_secret(), "AT");
         assert_eq!(ok.refresh_token.expose_secret(), "RT");
 
+        let no_rt = parse_token_response(
+            r#"{"token_type":"Bearer","expires_in":3600,"access_token":"AT2"}"#.to_string(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(no_rt.access_token.expose_secret(), "AT2");
+        assert_eq!(no_rt.refresh_token.expose_secret(), "");
+
         let err = parse_token_response(
             r#"{"error":"invalid_grant","error_description":"AADSTS9002313: Invalid request"}"#
                 .to_string(),
+            true,
         )
         .expect_err("error body must surface");
         assert!(err.to_string().contains("AADSTS9002313"));
+    }
+
+    #[test]
+    fn google_authorize_url_carries_offline_mail_scope() {
+        let url = google_authorize_url(
+            "g-client",
+            "http://127.0.0.1:50001/",
+            "chal",
+            "st1",
+            Some("user@gmail.com"),
+        );
+        let parsed = Url::parse(&url).unwrap();
+        assert_eq!(parsed.domain(), Some("accounts.google.com"));
+        let query: BTreeMap<_, _> = parsed.query_pairs().collect();
+        assert_eq!(query.get("access_type").unwrap(), "offline");
+        assert_eq!(query.get("prompt").unwrap(), "consent");
+        assert_eq!(query.get("login_hint").unwrap(), "user@gmail.com");
+        assert!(query
+            .get("scope")
+            .unwrap()
+            .contains("https://mail.google.com/"));
+    }
+
+    #[test]
+    fn loopback_skips_favicon_before_redirect() {
+        let loopback = Loopback::bind().unwrap();
+        let port = loopback.port;
+        let handle = std::thread::spawn(move || {
+            let mut fav = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let _ = fav.write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+            let mut fav_resp = String::new();
+            let _ = fav.read_to_string(&mut fav_resp);
+
+            let mut conn = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let _ =
+                conn.write_all(b"GET /?code=g_code&state=s1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+            let mut resp = String::new();
+            let _ = conn.read_to_string(&mut resp);
+            (fav_resp, resp)
+        });
+        let code = loopback
+            .wait_for_code(Duration::from_secs(5), "s1")
+            .unwrap();
+        assert_eq!(code, "g_code");
+        let (fav_resp, _) = handle.join().unwrap();
+        assert!(fav_resp.starts_with("HTTP/1.1 204"));
+    }
+
+    #[test]
+    fn invalid_grant_marks_reauth_required() {
+        let err = parse_token_response(
+            r#"{"error":"invalid_grant","error_description":"Token has been expired or revoked."}"#
+                .to_string(),
+            false,
+        )
+        .expect_err("invalid_grant must fail");
+        assert!(err.is_reauth_required(), "{err:?}");
+    }
+
+    #[test]
+    fn google_exchange_sends_secret_when_present() {
+        let with_sec = google_token_form("cid", Some("sec"), "c", "v", "http://127.0.0.1:1/");
+        assert!(with_sec
+            .iter()
+            .any(|(k, v)| *k == "client_secret" && v == "sec"));
+        let without_sec = google_token_form("cid", None, "c", "v", "http://127.0.0.1:1/");
+        assert!(!without_sec.iter().any(|(k, _)| *k == "client_secret"));
+    }
+
+    #[test]
+    fn outlook_authorize_url_uses_single_builder_and_hint() {
+        let url = outlook_authorize_url(
+            "ms-cid",
+            "http://127.0.0.1:50002/",
+            "chal",
+            "st2",
+            Some("user@outlook.com"),
+        )
+        .unwrap();
+        let parsed = Url::parse(&url).unwrap();
+        let query: BTreeMap<_, _> = parsed.query_pairs().collect();
+        assert_eq!(query.get("client_id").unwrap(), "ms-cid");
+        assert_eq!(query.get("login_hint").unwrap(), "user@outlook.com");
+        assert!(query
+            .get("scope")
+            .unwrap()
+            .contains("outlook.office.com/IMAP.AccessAsUser.All"));
     }
 }

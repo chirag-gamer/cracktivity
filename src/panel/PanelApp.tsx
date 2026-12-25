@@ -5,7 +5,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Text } from "@fluentui/react-components";
-import { CheckCircle2, ExternalLink, Inbox } from "lucide-react";
+import { IconCheckCircle, IconExternal, IconInbox } from "../shared/icons";
 import { ipc } from "../shared/ipc";
 import { S } from "../shared/strings";
 import { Avatar, BadgePill } from "../shared/ui";
@@ -134,7 +134,7 @@ export function PanelApp() {
       <header className="panel-header">
         <div className="panel-header-title">
           <span className="panel-brand-dot">
-            <Inbox size={14} />
+            <IconInbox size={14} />
           </span>
           <span>{S.panelTitle}</span>
         </div>
@@ -145,13 +145,13 @@ export function PanelApp() {
           data-testid="panel-open-main"
         >
           <span>{S.openInApp}</span>
-          <ExternalLink size={12} />
+          <IconExternal size={12} />
         </button>
       </header>
 
       {queue.length === 0 ? (
         <div className="empty panel-empty" role="status">
-          <CheckCircle2 size={20} style={{ color: "var(--status-success)" }} />
+          <IconCheckCircle size={20} style={{ color: "var(--status-success)" }} />
           <span>{S.panelEmpty}</span>
         </div>
       ) : (

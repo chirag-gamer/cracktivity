@@ -7,7 +7,7 @@
  */
 import { useCallback, useEffect, useState } from "react";
 import { Text } from "@fluentui/react-components";
-import { Archive, Brush, RotateCcw } from "lucide-react";
+import { IconArchive, IconBroom, IconReset } from "../shared/icons";
 import { ipc } from "../shared/ipc";
 import { S } from "../shared/strings";
 import { Avatar, BadgePill } from "../shared/ui";
@@ -86,7 +86,7 @@ export function CleanupView() {
     <div className="pane-list" data-testid="cleanup-view" role="list">
       {archivedCount !== null && (
         <div className="undo-bar" data-testid="undo-bar">
-          <Archive size={14} />
+          <IconArchive size={14} />
           <span>{S.archived(archivedCount)}</span>
           <button
             type="button"
@@ -94,7 +94,7 @@ export function CleanupView() {
             onClick={doUndo}
             data-testid="undo-archive"
           >
-            <RotateCcw size={13} />
+            <IconReset size={13} />
             <span>{S.undo}</span>
           </button>
         </div>
@@ -103,7 +103,7 @@ export function CleanupView() {
         <div className="pane-list empty">
           <div className="empty-state-inner">
             <div className="empty-icon-tile is-pulsing">
-              <Brush size={20} />
+              <IconBroom size={20} />
             </div>
             <div className="empty-title">{S.loading}</div>
           </div>
@@ -113,7 +113,7 @@ export function CleanupView() {
         <div className="pane-list empty" role="status">
           <div className="empty-state-inner">
             <div className="empty-icon-tile">
-              <Brush size={20} />
+              <IconBroom size={20} />
             </div>
             <div className="empty-title">{S.cleanupEmpty}</div>
             <div className="empty-subtitle">
@@ -156,7 +156,7 @@ export function CleanupView() {
                   disabled={state === "busy" || !r.list_unsubscribe}
                   onClick={() => doUnsubscribe(r)}
                 >
-                  <Brush size={13} />
+                  <IconBroom size={13} />
                   <span>
                     {state === "busy"
                       ? S.unsubscribing
@@ -173,7 +173,7 @@ export function CleanupView() {
                   data-testid={`archive-${r.sender_email}`}
                   onClick={() => doBulkArchive(r)}
                 >
-                  <Archive size={13} />
+                  <IconArchive size={13} />
                   <span>{S.archiveAll}</span>
                 </button>
               </div>

@@ -163,6 +163,14 @@ pub fn hide_panel(app: &AppHandle) -> tauri::Result<()> {
 /// ShellExecuteW ("open").
 #[cfg(windows)]
 pub fn open_url(_app: &AppHandle, url: &str) -> Result<(), String> {
+    open_external(url)
+}
+
+/// ShellExecuteW without an `AppHandle` (SIWC sign-in runs on a blocking
+/// thread). Never route URLs through `cmd /C start`: cmd.exe treats `&` as a
+/// command separator and truncates the URL (RC-1).
+#[cfg(windows)]
+pub fn open_external(url: &str) -> Result<(), String> {
     use windows::core::HSTRING;
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -188,6 +196,11 @@ pub fn open_url(_app: &AppHandle, url: &str) -> Result<(), String> {
 
 #[cfg(not(windows))]
 pub fn open_url(_app: &AppHandle, _url: &str) -> Result<(), String> {
+    Err("unsupported platform".into())
+}
+
+#[cfg(not(windows))]
+pub fn open_external(_url: &str) -> Result<(), String> {
     Err("unsupported platform".into())
 }
 

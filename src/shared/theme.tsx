@@ -1,11 +1,8 @@
 /**
- * Theming (FR-29, Phase 5): system/light/dark choice (user-selectable in
- * Settings, `appearance.theme`), resolved instantly at the CSS-variable
- * layer by FluentProvider theme swap. no re-style pass, no tearing. The
- * html background + color-scheme are driven from `data-theme` so the
- * WebView surface outside the provider never flashes (D-040).
+ * Theming (FR-29, Phase 10 / D-054): Warm, toned-down VS Code Dark+ palette and
+ * matching Warm Light parity resolved cleanly via FluentProvider + `data-theme`.
  */
-import React, { createContext, useContext, useEffect, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import {
   FluentProvider,
   createLightTheme,
@@ -13,115 +10,189 @@ import {
   type BrandVariants,
   type Theme,
 } from "@fluentui/react-components";
-import { LucideProvider } from "lucide-react";
 import { readLocalPref, writePref, syncDbPref } from "./prefs";
+import { PALETTE_VAR_NAMES, paletteById, paletteVars, type Palette } from "./palettes";
 
 export type ThemeMode = "light" | "dark";
-export type ThemeChoice = ThemeMode | "system";
+/** "system" / "light" / "dark" (built-in cracktivity theme) or a named palette id (D-058). */
+export type ThemeChoice = string;
 
 const THEME_LOCAL_KEY = "cracktivity.theme";
 const THEME_DB_KEY = "appearance.theme";
+/** Pre-paint mirror for named palettes: `${mode} ${windowBg}` (read by index.html). */
+const PAINT_LOCAL_KEY = "cracktivity.theme.paint";
+
+export const isThemeChoice = (v: string): boolean =>
+  v === "light" || v === "dark" || v === "system" || paletteById(v) !== undefined;
 
 /**
- * cracktivity brand ramp (FR-28, D-049): WCAG AA-calibrated blue accent scale.
- * Shade 50 (#2563eb) achieves 5.17:1 contrast with #ffffff; shade 40 (#1d4ed8)
- * achieves 6.70:1 contrast with #ffffff for light-mode primary fills.
+ * Toned-down VS Code Dark+ steel-blue ramp on warm charcoal surfaces.
+ * #3A6B94 with #F4F1EC ink achieves 5.02:1 WCAG AA contrast; hover #457AA6;
+ * foreground link/focus #6DA4D4 clears >=4.79:1 across all elevated surfaces.
  */
 const BRAND: BrandVariants = {
-  10: "#061226",
-  20: "#0b2144",
-  30: "#123469",
-  40: "#1d4ed8",
-  50: "#2563eb",
-  60: "#3b82f6",
-  70: "#60a5fa",
-  80: "#7bb6fc",
-  90: "#9ec9fd",
-  100: "#bfdafe",
-  110: "#d8e9fe",
-  120: "#e8f2ff",
-  130: "#f2f7ff",
-  140: "#f8fbff",
-  150: "#fbfdff",
-  160: "#ffffff",
+  10: "#121A22",
+  20: "#1B2834",
+  30: "#243647",
+  40: "#2D455B",
+  50: "#345470",
+  60: "#2F5F87",
+  70: "#35658C",
+  80: "#3A6B94",
+  90: "#457AA6",
+  100: "#588CB8",
+  110: "#6DA4D4",
+  120: "#85B5DF",
+  130: "#A0C7E9",
+  140: "#BED9F2",
+  150: "#DCEBF8",
+  160: "#F4F1EC",
 };
 
-/**
- * Dark surfaces calibrated for distinct elevation separation and WCAG AA
- * contrast (≥4.5:1 for all text tokens, ≥3:1 for interactive borders/focus).
- */
-const cracktivityDark: Theme = (() => {
+export const cracktivityDark: Theme = (() => {
   const base = createDarkTheme(BRAND);
   return {
     ...base,
-    colorNeutralBackground1: "#090a0d",
-    colorNeutralBackground1Hover: "#151820",
-    colorNeutralBackground1Selected: "#1c202a",
-    colorNeutralBackground2: "#0d0f14",
-    colorNeutralBackground2Hover: "#181b24",
-    colorNeutralBackground2Selected: "#1f2430",
-    colorNeutralBackground3: "#14171f",
-    colorNeutralBackground4: "#1a1e28",
-    colorNeutralBackground5: "#202531",
-    colorNeutralBackground6: "#262c3a",
-    colorNeutralForeground1: "#f3f4f6",
-    colorNeutralForeground2: "#b8beca",
-    colorNeutralForeground3: "#8b93a2",
-    colorNeutralStroke1: "#1f232d",
-    colorNeutralStroke2: "#2a2f3d",
-    colorNeutralStrokeAccessible: "#9ca3af",
-    colorBrandBackground: "#2563eb",
-    colorBrandBackgroundHover: "#1d4ed8",
-    colorBrandBackgroundPressed: "#1e40af",
-    colorBrandForeground1: "#60a5fa",
-    colorBrandForeground2: "#93c5fd",
+    borderRadiusNone: "0px",
+    borderRadiusSmall: "2px",
+    borderRadiusMedium: "3px",
+    borderRadiusLarge: "4px",
+    borderRadiusXLarge: "4px",
+    colorNeutralBackground1: "#1F1D1B",
+    colorNeutralBackground1Hover: "#2E2B27",
+    colorNeutralBackground1Selected: "#28323B",
+    colorNeutralBackground2: "#181715",
+    colorNeutralBackground2Hover: "#2E2B27",
+    colorNeutralBackground2Selected: "#36322D",
+    colorNeutralBackground3: "#22201E",
+    colorNeutralBackground4: "#262421",
+    colorNeutralBackground5: "#2C2926",
+    colorNeutralBackground6: "#322F2B",
+    colorNeutralForeground1: "#DDD8D0",
+    colorNeutralForeground2: "#BAB3A9",
+    colorNeutralForeground3: "#A39C92",
+    colorNeutralStroke1: "#3A3631",
+    colorNeutralStroke2: "#47423D",
+    colorNeutralStrokeAccessible: "#A39C92",
+    colorBrandBackground: "#3A6B94",
+    colorBrandBackgroundHover: "#457AA6",
+    colorBrandBackgroundPressed: "#588CB8",
+    colorBrandBackgroundSelected: "#3A6B94",
+    colorNeutralForegroundOnBrand: "#F4F1EC",
+    colorBrandForeground1: "#6DA4D4",
+    colorBrandForeground2: "#85B5DF",
+    colorBrandStroke1: "#6DA4D4",
+    colorBrandStroke2: "#85B5DF",
+    colorCompoundBrandBackground: "#3A6B94",
+    colorCompoundBrandBackgroundHover: "#457AA6",
+    colorCompoundBrandBackgroundPressed: "#588CB8",
+    colorCompoundBrandForeground1: "#6DA4D4",
+    colorCompoundBrandStroke: "#6DA4D4",
+    colorStrokeFocus2: "#6DA4D4",
   };
 })();
 
-/** Light theme with distinct surface elevation and WCAG AA muted foregrounds. */
-const cracktivityLight: Theme = (() => {
+/** Warm Light parity theme calibrated for crisp daylight readability. */
+export const cracktivityLight: Theme = (() => {
   const base = createLightTheme(BRAND);
   return {
     ...base,
-    colorNeutralBackground1: "#ffffff",
-    colorNeutralBackground1Hover: "#f3f5f9",
-    colorNeutralBackground1Selected: "#e9eef8",
-    colorNeutralBackground2: "#f5f6f9",
-    colorNeutralBackground2Hover: "#ebedf3",
-    colorNeutralBackground2Selected: "#e2e6f0",
-    colorNeutralBackground3: "#eef0f5",
-    colorNeutralForeground1: "#111827",
-    colorNeutralForeground2: "#374151",
-    colorNeutralForeground3: "#5b6472",
-    colorNeutralStroke1: "#e2e6ee",
-    colorNeutralStroke2: "#cfd5e2",
-    colorNeutralStrokeAccessible: "#4b5563",
-    colorBrandBackground: "#1d4ed8",
-    colorBrandBackgroundHover: "#1e40af",
-    colorBrandBackgroundPressed: "#1e3a8a",
-    colorBrandForeground1: "#1d4ed8",
-    colorBrandForeground2: "#1e40af",
+    borderRadiusNone: "0px",
+    borderRadiusSmall: "2px",
+    borderRadiusMedium: "3px",
+    borderRadiusLarge: "4px",
+    borderRadiusXLarge: "4px",
+    colorNeutralBackground1: "#FAF8F5",
+    colorNeutralBackground1Hover: "#EBE7E1",
+    colorNeutralBackground1Selected: "#E4ECF4",
+    colorNeutralBackground2: "#F3F1ED",
+    colorNeutralBackground2Hover: "#EBE7E1",
+    colorNeutralBackground2Selected: "#E8E4DC",
+    colorNeutralBackground3: "#F0EDE8",
+    colorNeutralBackground4: "#FFFFFF",
+    colorNeutralForeground1: "#262320",
+    colorNeutralForeground2: "#524D47",
+    colorNeutralForeground3: "#69635B",
+    colorNeutralStroke1: "#DCD7CE",
+    colorNeutralStroke2: "#C7C1B7",
+    colorNeutralStrokeAccessible: "#69635B",
+    colorBrandBackground: "#2F5F87",
+    colorBrandBackgroundHover: "#275175",
+    colorBrandBackgroundPressed: "#243647",
+    colorBrandBackgroundSelected: "#2F5F87",
+    colorNeutralForegroundOnBrand: "#FAF8F5",
+    colorBrandForeground1: "#2B5B84",
+    colorBrandForeground2: "#243647",
+    colorBrandStroke1: "#2B5B84",
+    colorBrandStroke2: "#275175",
+    colorCompoundBrandBackground: "#2F5F87",
+    colorCompoundBrandBackgroundHover: "#275175",
+    colorCompoundBrandBackgroundPressed: "#243647",
+    colorCompoundBrandForeground1: "#2B5B84",
+    colorCompoundBrandStroke: "#2B5B84",
+    colorStrokeFocus2: "#2B5B84",
   };
 })();
 
-const themeFor = (mode: ThemeMode): Theme =>
-  mode === "dark" ? cracktivityDark : cracktivityLight;
+/** Fluent theme for a named palette: same radii as the built-in themes. */
+export function fluentForPalette(p: Palette): Theme {
+  const b = p.base;
+  const base = p.mode === "dark" ? cracktivityDark : cracktivityLight;
+  return {
+    ...base,
+    colorNeutralBackground1: b.list,
+    colorNeutralBackground1Hover: b.hover,
+    colorNeutralBackground1Selected: b.selected,
+    colorNeutralBackground2: b.window,
+    colorNeutralBackground2Hover: b.hover,
+    colorNeutralBackground2Selected: b.selected,
+    colorNeutralBackground3: b.reader,
+    colorNeutralBackground4: b.elevated,
+    colorNeutralBackground5: b.card,
+    colorNeutralBackground6: b.input,
+    colorNeutralForeground1: b.fg,
+    colorNeutralForeground2: b.fg2,
+    colorNeutralForeground3: b.muted,
+    colorNeutralStroke1: b.border,
+    colorNeutralStroke2: b.borderStrong,
+    colorNeutralStrokeAccessible: b.muted,
+    colorBrandBackground: b.accent,
+    colorBrandBackgroundHover: b.accentHover,
+    colorBrandBackgroundPressed: b.accentHover,
+    colorBrandBackgroundSelected: b.accent,
+    colorNeutralForegroundOnBrand: b.onAccent,
+    colorBrandForeground1: b.accentFg,
+    colorBrandForeground2: b.accentFg,
+    colorBrandStroke1: b.accentFg,
+    colorBrandStroke2: b.accentFg,
+    colorCompoundBrandBackground: b.accent,
+    colorCompoundBrandBackgroundHover: b.accentHover,
+    colorCompoundBrandBackgroundPressed: b.accentHover,
+    colorCompoundBrandForeground1: b.accentFg,
+    colorCompoundBrandStroke: b.accentFg,
+    colorStrokeFocus2: b.accentFg,
+  };
+}
 
-export const resolveMode = (choice: ThemeChoice, systemDark: boolean): ThemeMode =>
-  choice === "system" ? (systemDark ? "dark" : "light") : choice;
+const themeFor = (mode: ThemeMode, palette: Palette | undefined): Theme =>
+  palette ? fluentForPalette(palette) : mode === "dark" ? cracktivityDark : cracktivityLight;
+
+export const resolveMode = (choice: ThemeChoice, systemDark: boolean): ThemeMode => {
+  if (choice === "light" || choice === "dark") return choice;
+  const palette = paletteById(choice);
+  if (palette) return palette.mode;
+  return systemDark ? "dark" : "light";
+};
 
 const initialChoice = (): ThemeChoice => {
   const v = readLocalPref(THEME_LOCAL_KEY);
-  return v === "light" || v === "dark" || v === "system" ? v : "system";
+  return v !== null && isThemeChoice(v) ? v : "system";
 };
 
 const initialSystemDark = (): boolean =>
   typeof window.matchMedia === "function" &&
   window.matchMedia("(prefers-color-scheme: dark)").matches;
 
-/** The system (or WebView) preferred scheme. `prefers-color-scheme` does
-    not reliably update live on Windows/WebView2, so Tauri's theme-changed
-    event is listened to as well (D-040). */
 function useSystemMode(): ThemeMode {
   const [systemDark, setSystemDark] = useState(initialSystemDark);
 
@@ -131,8 +202,6 @@ function useSystemMode(): ThemeMode {
     const apply = () => setSystemDark(mq.matches);
     apply();
     mq.addEventListener("change", apply);
-    // The Tauri subscription is async; a `disposed` flag keeps a late
-    // resolution from leaking the listener (same pattern as PanelApp).
     let disposed = false;
     let unlisten: (() => void) | undefined;
     void import("@tauri-apps/api/window")
@@ -176,36 +245,46 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const [choice, setChoiceState] = useState<ThemeChoice>(initialChoice);
   const system = useSystemMode();
   const mode = resolveMode(choice, system === "dark");
+  const palette = paletteById(choice);
 
-  // The DB row is canonical; adopt it on mount (both windows converge).
   useEffect(() => {
     syncDbPref(THEME_DB_KEY, THEME_LOCAL_KEY, (v) => {
-      if (v === "light" || v === "dark" || v === "system") setChoiceState(v);
+      if (isThemeChoice(v)) setChoiceState(v);
     });
   }, []);
 
-  // Keep the document surface in lockstep with the provider theme.
   useEffect(() => {
-    document.documentElement.setAttribute("data-theme", mode);
-    document.documentElement.style.colorScheme = mode;
-  }, [mode]);
+    const root = document.documentElement;
+    root.setAttribute("data-theme", mode);
+    root.style.colorScheme = mode;
+    for (const name of PALETTE_VAR_NAMES) root.style.removeProperty(name);
+    if (palette) {
+      root.setAttribute("data-palette", palette.id);
+      for (const [name, value] of Object.entries(paletteVars(palette))) {
+        root.style.setProperty(name, value);
+      }
+    } else {
+      root.removeAttribute("data-palette");
+    }
+    try {
+      if (palette) localStorage.setItem(PAINT_LOCAL_KEY, `${palette.mode} ${palette.base.window}`);
+      else localStorage.removeItem(PAINT_LOCAL_KEY);
+    } catch {
+      /* storage unavailable: the pre-paint falls back to light/dark */
+    }
+  }, [mode, palette]);
 
-  const setChoice = (c: ThemeChoice) => {
+  const setChoice = useCallback((c: ThemeChoice) => {
     setChoiceState(c);
     writePref(THEME_DB_KEY, THEME_LOCAL_KEY, c);
-  };
+  }, []);
+
+  const ctxValue = useMemo(() => ({ choice, mode, setChoice }), [choice, mode, setChoice]);
 
   return (
-    <ChoiceContext.Provider value={{ choice, mode, setChoice }}>
-      {/* FluentProvider does not self-fill, but its style prop is copied
-          into every portal surface (Tooltip/Dialog, fluentui #29184). so
-          the height lives on this wrapper, not on the provider. */}
+    <ChoiceContext.Provider value={ctxValue}>
       <div className="provider-root">
-        <FluentProvider theme={themeFor(mode)}>
-          <LucideProvider size={15} strokeWidth={1.75}>
-            {children}
-          </LucideProvider>
-        </FluentProvider>
+        <FluentProvider theme={themeFor(mode, palette)}>{children}</FluentProvider>
       </div>
     </ChoiceContext.Provider>
   );

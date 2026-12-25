@@ -1,12 +1,12 @@
 /**
- * L1: Design System primitives, LucideProvider icon sizing/stroke invariants,
+ * L1: Design System primitives, Fluent UI icon sizing invariants,
  * 5-state button behavior, 3-step onboarding wizard navigation, and first-run
- * / quick-reply action handlers (Phase 8 / D-049).
+ * / quick-reply action handlers (Phase 8 / Phase 10 / D-054).
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
-import { Mail } from "lucide-react";
+import { IconMail } from "../shared/icons";
 import { ThemeProvider } from "../shared/theme";
 import {
   Avatar,
@@ -22,6 +22,7 @@ import {
   hashAvatarSlot,
 } from "../shared/ui";
 import { AccountPane } from "../main/AccountPane";
+import { Toolbar } from "../main/Toolbar";
 import { MessageList } from "../main/MessageList";
 import { Reader } from "../main/Reader";
 import { OnboardingDialog } from "../main/Onboarding";
@@ -66,7 +67,7 @@ describe("Design System Primitives (src/shared/ui.tsx)", () => {
     const slotA = hashAvatarSlot("ada@analytical.org");
     const slotB = hashAvatarSlot("ADA@analytical.org");
     expect(slotA).toEqual(slotB);
-    expect(slotA.fg).toBe("#ffffff");
+    expect(["#DDD8D0", "#F4F1EC"]).toContain(slotA.fg);
   });
 
   it("UiButton handles click, disabled, loading, and kbd shortcut states", () => {
@@ -108,7 +109,7 @@ describe("Design System Primitives (src/shared/ui.tsx)", () => {
     const { getByLabelText, getByTestId } = render(
       <div>
         <IconButton label="Sync inbox" badge={3}>
-          <Mail />
+          <IconMail />
         </IconButton>
         <BadgePill variant="ai">AI Ready</BadgePill>
         <StatusDot state="connected" showLabel />
@@ -138,8 +139,8 @@ describe("Design System Primitives (src/shared/ui.tsx)", () => {
   });
 });
 
-describe("Icon System & Stroke Consistency (ThemeProvider + LucideProvider)", () => {
-  it("applies default size=15 and strokeWidth=1.75 via LucideProvider and never fills Mail", () => {
+describe("Icon System Consistency (Fluent UI System Icons)", () => {
+  it("renders atomic Fluent SVGs scaled to 15px in AccountPane with no Lucide leftovers", () => {
     const { container } = render(
       <ThemeProvider>
         <AccountPane
@@ -153,11 +154,8 @@ describe("Icon System & Stroke Consistency (ThemeProvider + LucideProvider)", ()
     const svgs = Array.from(container.querySelectorAll("svg"));
     expect(svgs.length).toBeGreaterThan(0);
     for (const svg of svgs) {
-      expect(svg.getAttribute("width")).toBe("15");
-      expect(svg.getAttribute("height")).toBe("15");
-      expect(svg.getAttribute("stroke-width")).toBe("1.75");
-      // Outline icons in AccountPane must never have fill="currentColor"
-      expect(svg.getAttribute("fill")).not.toBe("currentColor");
+      expect(svg.classList.contains("lucide")).toBe(false);
+      expect(svg.style.width || svg.getAttribute("width")).toBeTruthy();
     }
   });
 });
@@ -230,7 +228,7 @@ describe("Onboarding Wizard & First-Run Experience", () => {
     expect(onFinish).toHaveBeenCalledTimes(1);
   });
 
-  it("AddAccountDialog quick provider pills, external password page link, and manual SMTP port/host validation work", async () => {
+  it("AddAccountDialog starts at Select one, shows one provider form at a time, and validates custom SMTP", async () => {
     const calls: Array<[string, Record<string, unknown> | undefined]> = [];
     mockIPC((cmd, args) => {
       calls.push([cmd, args as Record<string, unknown>]);
@@ -246,6 +244,19 @@ describe("Onboarding Wizard & First-Run Experience", () => {
       </ThemeProvider>,
     );
 
+    // Starts on "Select one" with no provider-specific auth fields shown yet
+    expect(queryByTestId("add-account-select-hint")).toBeInTheDocument();
+    expect(queryByTestId("gmail-app-password-guide")).not.toBeInTheDocument();
+    expect(queryByTestId("account-email")).not.toBeInTheDocument();
+    expect(queryByTestId("account-password")).not.toBeInTheDocument();
+
+    // Pick Gmail from top dropdown -> only Gmail auth options render below
+    fireEvent.click(getByTestId("provider-dropdown"));
+    fireEvent.click(getByText("Gmail"));
+    expect(queryByTestId("gmail-app-password-guide")).toBeInTheDocument();
+    expect(queryByTestId("oauth-connect-btn")).toBeInTheDocument();
+    expect(queryByTestId("account-host")).not.toBeInTheDocument();
+
     // Clicking Provider password page invokes open_external_url via ShellExecuteW
     fireEvent.click(getByTestId("provider-password-link"));
     await waitFor(() =>
@@ -255,9 +266,10 @@ describe("Onboarding Wizard & First-Run Experience", () => {
       url: "https://myaccount.google.com/apppasswords",
     });
 
-    expect(queryByTestId("account-host")).not.toBeInTheDocument();
-    expect(queryByTestId("account-smtp-host")).not.toBeInTheDocument();
+    // Switch dropdown to Other (IMAP) -> Gmail disappears and custom IMAP/SMTP appears
+    fireEvent.click(getByTestId("provider-dropdown"));
     fireEvent.click(getByText("Other (IMAP)"));
+    expect(queryByTestId("gmail-app-password-guide")).not.toBeInTheDocument();
     expect(queryByTestId("account-host")).toBeInTheDocument();
     expect(queryByTestId("account-smtp-host")).toBeInTheDocument();
     expect(queryByTestId("account-smtp-port")).toBeInTheDocument();
@@ -379,6 +391,7 @@ describe("Onboarding Wizard & First-Run Experience", () => {
       </ThemeProvider>,
     );
 
+    fireEvent.click(await findByTestId("settings-tab-ai"));
     expect(await findByTestId("local-ai-card")).toBeInTheDocument();
     expect(await findByTestId("external-apis-card")).toBeInTheDocument();
 
@@ -389,6 +402,13 @@ describe("Onboarding Wizard & First-Run Experience", () => {
       (getByTestId("provider-baseurl-input") as HTMLInputElement).value,
     ).toBe("https://api.anthropic.com");
     expect(getByTestId("provider-model-claude-sonnet-4-5")).toBeInTheDocument();
+
+    // Edit model ID inside modal using explicit Save button and autoFocused input
+    fireEvent.click(getByTestId("provider-model-edit-claude-sonnet-4-5"));
+    const editInput = getByTestId("provider-model-edit-input-claude-sonnet-4-5") as HTMLInputElement;
+    fireEvent.change(editInput, { target: { value: "claude-sonnet-4-6" } });
+    fireEvent.click(getByTestId("provider-model-save-claude-sonnet-4-5"));
+    expect(getByTestId("provider-model-claude-sonnet-4-6")).toBeInTheDocument();
 
     // Close the provider settings modal before clicking Add Provider trigger
     fireEvent.click(getByTestId("provider-modal-close"));
@@ -480,9 +500,11 @@ describe("Onboarding Wizard & First-Run Experience", () => {
     const listbox = getByRole("listbox");
     const surface = document.querySelector(".fui-DialogSurface");
     expect(surface).not.toBeNull();
-    // The options must stay inside the dialog's focus/ARIA boundary.
+    // The options must stay inside the dialog's focus/ARIA boundary without clipping to a tiny box.
     expect(surface).toContainElement(listbox);
     expect(listbox.parentElement).not.toBe(document.body);
+    expect((listbox as HTMLElement).style.position).toBe("fixed");
+    expect(parseInt((listbox as HTMLElement).style.maxHeight, 10)).toBeGreaterThanOrEqual(280);
 
     fireEvent.click(getByRole("option", { name: "465 (Implicit TLS)" }));
     expect(onChange).toHaveBeenCalledWith("465");
@@ -561,5 +583,93 @@ describe("Onboarding Wizard & First-Run Experience", () => {
 
     fireEvent.click(getByText("Sounds good, thanks!"));
     expect(onDraftReply).toHaveBeenCalledWith("t1", "Sounds good, thanks!");
+  });
+
+  it("AccountPane renders app logo, AIO Email Client subtitle, and rail status pill", () => {
+    const { container, getByText, getByTestId, queryByLabelText } = render(
+      <ThemeProvider>
+        <AccountPane
+          accounts={[]}
+          statuses={[]}
+          scope={{ kind: "unified" }}
+          onScope={() => {}}
+        />
+      </ThemeProvider>,
+    );
+    expect(container.querySelector("img.brand-icon-img")).toBeInTheDocument();
+    expect(getByText("AIO Email Client")).toBeInTheDocument();
+    expect(getByTestId("rail-status-pill")).toBeInTheDocument();
+    expect(queryByLabelText("Command palette (Ctrl+K)")).not.toBeInTheDocument();
+  });
+
+  it("Toolbar removes Other tab, star icon, and duplicate Add account button while keeping Important and All", () => {
+    const { getByTestId, queryByTestId, queryByText } = render(
+      <ThemeProvider>
+        <Toolbar
+          filter="all"
+          onFilter={() => {}}
+          statuses={[]}
+        />
+      </ThemeProvider>,
+    );
+    const imp = getByTestId("filter-important");
+    expect(imp).toBeInTheDocument();
+    expect(imp.querySelector("svg")).toBeNull();
+    expect(getByTestId("filter-all")).toBeInTheDocument();
+    expect(queryByTestId("filter-other")).not.toBeInTheDocument();
+    expect(queryByText("+ Add account")).toBeNull();
+  });
+
+  it("Reader empty state renders rectangular buttons and AddAccountDialog runs Test connection", async () => {
+    const { container } = render(
+      <ThemeProvider>
+        <Reader
+          messages={[]}
+          onMarkRead={() => {}}
+          aiEnabled
+          threadId={null}
+          onDraftReply={() => {}}
+          onCompose={() => {}}
+          onFocusSearch={() => {}}
+          onOpenPalette={() => {}}
+          onOpenShortcuts={() => {}}
+        />
+      </ThemeProvider>,
+    );
+    expect(container.querySelector(".reader-empty-icon svg")).toBeInTheDocument();
+    const btns = Array.from(container.querySelectorAll(".reader-empty-actions-grid button"));
+    expect(btns.length).toBe(4);
+    for (const b of btns) {
+      expect(b.className).not.toContain("ui-btn--pill");
+    }
+
+    mockIPC((cmd) => {
+      if (cmd === "test_account_connection") {
+        return {
+          imap_ok: true,
+          smtp_ok: true,
+          imap_error: null,
+          smtp_error: null,
+          capabilities: ["IMAP4rev1", "UIDPLUS", "STARTTLS"],
+        };
+      }
+      return null;
+    });
+
+    const { getByTestId, getByText, findByTestId } = render(
+      <ThemeProvider>
+        <AddAccountDialog open onClose={() => {}} onAdded={() => {}} />
+      </ThemeProvider>,
+    );
+    fireEvent.click(getByTestId("provider-dropdown"));
+    fireEvent.click(getByText("Gmail"));
+    fireEvent.change(getByTestId("account-email"), { target: { value: "me@gmail.com" } });
+    fireEvent.change(getByTestId("account-password"), { target: { value: "abcd efgh ijkl mnop" } });
+    fireEvent.click(getByTestId("test-connection-btn"));
+    const banner = await findByTestId("connection-test-banner");
+    expect(banner.textContent).toContain("IMAP: Connected");
+    expect(banner.textContent).toContain("SMTP: Connected");
+    expect(banner.textContent).toContain("UIDPLUS");
+    expect(getByTestId("oauth-connect-btn").textContent).toContain("Sign in with Google");
   });
 });

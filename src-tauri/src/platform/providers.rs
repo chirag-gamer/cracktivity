@@ -48,7 +48,8 @@ pub const GMAIL: Provider = Provider {
     app_password_url: Some("https://myaccount.google.com/apppasswords"),
     requires_manual_imap_enable: false,
     // 2-Step Verification is required before app passwords exist at all.
-    setup_note: "Requires 2-Step Verification; create a 16-character app password",
+    setup_note:
+        "Requires 2-Step Verification; paste your 16-char app password or connect with Google OAuth",
 };
 
 pub const ICLOUD: Provider = Provider {
@@ -163,6 +164,17 @@ pub fn delete_account_secret(target: &str) -> Result<(), keyring_core::Error> {
     crate::platform::keyring::delete_secret(target)
 }
 
+/// Normalizes app passwords copied with spaces (Google, Yahoo, iCloud, Zoho)
+/// while preserving dashes and internal characters in generic IMAP passwords.
+pub fn normalize_app_password(provider: &str, raw: &str) -> String {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "gmail" | "icloud" | "yahoo" | "zoho" => {
+            raw.chars().filter(|c| !c.is_ascii_whitespace()).collect()
+        }
+        _ => raw.trim().to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,5 +234,21 @@ mod tests {
         assert_eq!(get_account_secret(&target).unwrap(), "app-passwörd €");
         delete_account_secret(&target).unwrap();
         assert!(get_account_secret(&target).is_err());
+    }
+
+    #[test]
+    fn normalize_app_password_strips_spaces_for_app_password_presets() {
+        assert_eq!(
+            normalize_app_password("gmail", "abcd efgh ijkl mnop"),
+            "abcdefghijklmnop"
+        );
+        assert_eq!(
+            normalize_app_password("icloud", "abcd-efgh-ijkl-mnop"),
+            "abcd-efgh-ijkl-mnop"
+        );
+        assert_eq!(
+            normalize_app_password("generic", "  keep inner space  "),
+            "keep inner space"
+        );
     }
 }

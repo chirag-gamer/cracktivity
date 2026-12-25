@@ -5,8 +5,9 @@
 //! draft stays retryable in the outbox (FR-18 AC).
 
 use lettre::message::Mailbox;
-use lettre::transport::smtp::authentication::Credentials;
+use lettre::transport::smtp::authentication::{Credentials, Mechanism, DEFAULT_MECHANISMS};
 use lettre::{Message, SmtpTransport, Transport};
+use std::time::Duration;
 
 use crate::store::dao;
 use crate::store::{Store, StoreError};
@@ -86,10 +87,97 @@ pub fn compose(params: &SubmitParams) -> Result<Vec<u8>, SendError> {
     Ok(builder.body(body)?.formatted())
 }
 
+/// iMIP REPLY message (RFC 6047 §2.4): `multipart/alternative` with a
+/// human-readable part and `text/calendar; method=REPLY; charset=UTF-8`.
+pub fn compose_imip_reply(
+    from_email: &str,
+    organizer: &str,
+    subject: &str,
+    text: &str,
+    ics: &str,
+) -> Result<Vec<u8>, SendError> {
+    use lettre::message::{header::ContentType, MultiPart, SinglePart};
+    let from: Mailbox = from_email
+        .parse()
+        .map_err(|_| SendError::BadAddress(from_email.to_string()))?;
+    let calendar_type = ContentType::parse("text/calendar; method=REPLY; charset=UTF-8")
+        .map_err(|e| SendError::Smtp(e.to_string()))?;
+    let msg = Message::builder()
+        .from(from)
+        .to(mailbox_of(organizer)?)
+        .subject(subject)
+        .multipart(
+            MultiPart::alternative()
+                .singlepart(SinglePart::plain(text.to_string()))
+                .singlepart(
+                    SinglePart::builder()
+                        .header(calendar_type)
+                        .body(ics.to_string()),
+                ),
+        )?;
+    Ok(msg.formatted())
+}
+
 fn mailbox_of(email: &str) -> Result<Mailbox, SendError> {
     email
         .parse()
         .map_err(|_| SendError::BadAddress(email.to_string()))
+}
+
+/// Authentication mechanism for SMTP submission and verification.
+#[derive(Debug, Clone, Copy)]
+pub enum SmtpAuth<'a> {
+    Password(&'a str),
+    Xoauth2(&'a str),
+}
+
+pub fn is_auto_sent_provider(provider: &str, smtp_host: &str) -> bool {
+    let p = provider.trim().to_ascii_lowercase();
+    let h = smtp_host.trim().to_ascii_lowercase();
+    matches!(p.as_str(), "gmail" | "zoho")
+        || h == "smtp.gmail.com"
+        || h == "smtp.zoho.com"
+        || h.ends_with(".zoho.com")
+}
+
+fn build_transport(
+    host: &str,
+    port: u16,
+    user: &str,
+    auth: SmtpAuth<'_>,
+) -> Result<SmtpTransport, SendError> {
+    crate::platform::netlog::record(host);
+    let (secret, mechanisms) = match auth {
+        SmtpAuth::Password(p) => (p.to_string(), DEFAULT_MECHANISMS.to_vec()),
+        SmtpAuth::Xoauth2(tok) => (tok.to_string(), vec![Mechanism::Xoauth2]),
+    };
+    let builder = if port == 465 {
+        SmtpTransport::relay(host)?
+    } else {
+        SmtpTransport::starttls_relay(host)?
+    };
+    Ok(builder
+        .port(port)
+        .timeout(Some(Duration::from_secs(20)))
+        .credentials(Credentials::new(user.to_string(), secret))
+        .authentication(mechanisms)
+        .build())
+}
+
+/// Verifies SMTP connectivity and credentials with EHLO + AUTH + NOOP.
+pub fn test_smtp_connection(
+    host: &str,
+    port: u16,
+    user: &str,
+    auth: SmtpAuth<'_>,
+) -> Result<(), SendError> {
+    let transport = build_transport(host, port, user, auth)?;
+    if !transport.test_connection()? {
+        return Err(SendError::Smtp(
+            "SMTP server rejected connection health check".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// SMTP submission. Port 465 = implicit TLS wrapper; 587 = STARTTLS
@@ -98,7 +186,7 @@ pub fn submit(
     host: &str,
     port: u16,
     user: &str,
-    password: &str,
+    auth: SmtpAuth<'_>,
     from: &str,
     recipients: &[&str],
     message: &[u8],
@@ -113,45 +201,21 @@ pub fn submit(
                 .map_err(|_| SendError::BadAddress((*r).into()))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    crate::platform::netlog::record(host);
     let envelope = lettre::address::Envelope::new(
         Some(from_mailbox.email),
         rcpts.into_iter().map(|m| m.email).collect(),
     )
     .map_err(|e| SendError::Smtp(e.to_string()))?;
-    let transport = if port == 465 {
-        SmtpTransport::relay(host)?
-    } else {
-        SmtpTransport::starttls_relay(host)?
-    }
-    .port(port)
-    .credentials(Credentials::new(user.to_string(), password.to_string()))
-    .build();
+    let transport = build_transport(host, port, user, auth)?;
     transport.send_raw(&envelope, message)?;
     Ok(())
 }
 
-/// The full send path for one draft: compose → submit → Sent APPEND → local
-/// sent row → contact note → draft removed (FR-17 AC: sending a draft
-/// removes it from Drafts).
-pub fn send_draft(
-    t: &mut dyn crate::mail::transport::MailTransport,
-    store: &Store,
-    draft_id: i64,
-    password: &str,
-) -> Result<(), SendError> {
-    let conn = store.conn();
-    let draft = dao::draft_by_id(conn, draft_id)?.ok_or(SendError::NotFound)?;
-    let account_id = draft.account_id;
-    let from_email: String = conn.query_row(
-        "SELECT email FROM accounts WHERE id = ?1",
-        [account_id],
-        |r| r.get(0),
-    )?;
-    let (smtp_host, smtp_port) = smtp_endpoint_of(conn, account_id)?;
-
-    // Threading headers follow the replied-to message.
-    let (in_reply_to, references) = match &draft.in_reply_to {
+pub(crate) fn reply_headers(
+    conn: &rusqlite::Connection,
+    in_reply_to: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    match in_reply_to {
         Some(mid) => {
             let refs: Option<String> = conn
                 .query_row(
@@ -160,10 +224,41 @@ pub fn send_draft(
                     |r| r.get(0),
                 )
                 .ok();
-            (Some(mid.clone()), refs.map(|r| format!("{r} {mid}")))
+            let refs_val = refs
+                .filter(|r| !r.trim().is_empty())
+                .map_or_else(|| mid.to_string(), |r| format!("{r} {mid}"));
+            (Some(mid.to_string()), Some(refs_val))
         }
         None => (None, None),
-    };
+    }
+}
+
+/// The full send path for one draft: compose → submit → contact note & draft
+/// removal → local sent row & best-effort Sent APPEND (FR-17/FR-18 AC:
+/// SMTP acceptance completes sending even if remote Sent APPEND fails).
+pub fn send_draft(
+    t: &mut dyn crate::mail::transport::MailTransport,
+    store: &Store,
+    draft_id: i64,
+    auth: SmtpAuth<'_>,
+) -> Result<(), SendError> {
+    let conn = store.conn();
+    let draft = dao::draft_by_id(conn, draft_id)?.ok_or(SendError::NotFound)?;
+    let account_id = draft.account_id;
+    let (from_email, smtp_username): (String, Option<String>) = conn.query_row(
+        "SELECT email, smtp_username FROM accounts WHERE id = ?1",
+        [account_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let auth_user = smtp_username
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(from_email.as_str());
+    let (smtp_host, smtp_port) = smtp_endpoint_of(conn, account_id)?;
+
+    // Threading headers follow the replied-to message.
+    let (in_reply_to, references) = reply_headers(conn, draft.in_reply_to.as_deref());
 
     let params = SubmitParams {
         from_email: from_email.clone(),
@@ -184,22 +279,40 @@ pub fn send_draft(
     submit(
         &smtp_host,
         smtp_port,
-        &from_email,
-        password,
+        auth_user,
+        auth,
         &from_email,
         &recipients,
         &raw,
     )?;
 
-    record_sent(t, store, account_id, draft_id, &params, in_reply_to, &raw)?;
-    dao::note_sent(conn, &draft.to)?;
-    dao::delete_draft(conn, draft_id)?;
+    // SMTP accepted the message — delete the draft right away and keep post-send
+    // bookkeeping (contacts + local sent mirror) best-effort so a transient SQLite
+    // lock never marks an already-sent email as failed or leaves it in Drafts.
+    if let Err(e) = dao::delete_draft(conn, draft_id) {
+        crate::platform::applog::record(
+            "warn",
+            format!("post-send draft {draft_id} cleanup hit DB error: {e}"),
+        );
+    }
+    if let Err(e) = dao::note_sent(conn, &draft.to) {
+        crate::platform::applog::record(
+            "warn",
+            format!("post-send contact bookkeeping failed for draft {draft_id}: {e}"),
+        );
+    }
+    if let Err(e) = record_sent(t, store, account_id, draft_id, &params, in_reply_to, &raw) {
+        crate::platform::applog::record(
+            "warn",
+            format!("post-send local/IMAP Sent mirror failed for draft {draft_id}: {e}"),
+        );
+    }
     Ok(())
 }
 
 /// Post-submission bookkeeping (FR-18 Sent APPEND + FR-13 local mirror):
-/// appends a `\Seen` copy to the account's Sent folder and mirrors the row
-/// into the local sent folder so the follow-up view sees it immediately.
+/// mirrors the sent message locally and best-effort appends `\Seen` to Sent
+/// for providers that do not auto-save sent messages on SMTP submission.
 pub fn record_sent(
     t: &mut dyn crate::mail::transport::MailTransport,
     store: &Store,
@@ -210,14 +323,40 @@ pub fn record_sent(
     raw: &[u8],
 ) -> Result<(), SendError> {
     let conn = store.conn();
-    let folders = t.list_folders()?;
-    let sent_name = folders
-        .iter()
-        .find(|f| f.role == Some(crate::mail::transport::SpecialRole::Sent))
-        .map(|f| f.name.clone());
-    let new_uid = match &sent_name {
-        Some(name) => t.append(name, raw, &["\\Seen".to_string()])?,
-        None => 0,
+    let (provider, stored_smtp_host): (String, Option<String>) = conn.query_row(
+        "SELECT provider, smtp_host FROM accounts WHERE id = ?1",
+        [account_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let resolved_host = stored_smtp_host.unwrap_or_default();
+    let auto_sent = is_auto_sent_provider(&provider, &resolved_host);
+
+    let local_sent_name: Option<String> = conn
+        .query_row(
+            "SELECT name FROM folders WHERE account_id = ?1 AND role = 'sent' LIMIT 1",
+            [account_id],
+            |r| r.get(0),
+        )
+        .ok();
+    let sent_name = match local_sent_name {
+        Some(name) => Some(name),
+        None => t.list_folders().ok().and_then(|folders| {
+            folders
+                .into_iter()
+                .find(|f| f.role == Some(crate::mail::transport::SpecialRole::Sent))
+                .map(|f| f.name)
+        }),
+    };
+
+    let new_uid = match (&sent_name, auto_sent) {
+        (Some(name), false) => match t.append(name, raw, &["\\Seen".to_string()]) {
+            Ok(uid) => uid,
+            Err(err) => {
+                eprintln!("[smtp] remote Sent APPEND failed after SMTP accept (non-fatal): {err}");
+                0
+            }
+        },
+        _ => 0,
     };
 
     if let Some(name) = sent_name {
@@ -327,7 +466,7 @@ mod tests {
         let account = dao::add_account(
             store.conn(),
             &NewAccount {
-                provider: "gmail",
+                provider: "icloud",
                 email: "me@example.com",
                 display_name: None,
                 auth_type: "app_password",
@@ -413,11 +552,185 @@ mod tests {
         assert_eq!(row.2, 0, "sent mail is read");
         assert!(row.0.starts_with("sent-42-"));
 
-        // Endpoint resolution: preset constant for gmail.
+        // Endpoint resolution: preset constant for icloud.
         assert_eq!(
             smtp_endpoint_of(store.conn(), account).unwrap(),
-            ("smtp.gmail.com".into(), 465)
+            ("smtp.mail.me.com".into(), 587)
         );
+        crate::platform::keyring::init();
+        let _ = crate::platform::keyring::delete_secret(target);
+    }
+
+    #[test]
+    fn record_sent_skips_remote_append_for_gmail_and_tolerates_append_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = "cracktivity.test.smtp.gmail_autosave";
+        let store = Store::open(dir.path(), target).unwrap();
+        let gmail_acc = dao::add_account(
+            store.conn(),
+            &NewAccount {
+                provider: "gmail",
+                email: "me@gmail.com",
+                display_name: None,
+                auth_type: "app_password",
+                credential_ref: target,
+                imap_host: None,
+                imap_port: None,
+                smtp_host: None,
+                smtp_port: None,
+            },
+        )
+        .unwrap();
+        dao::upsert_folder(
+            store.conn(),
+            gmail_acc,
+            "[Gmail]/Sent Mail",
+            Some("sent"),
+            &crate::store::dao::FolderUpsert {
+                uidvalidity: 1,
+                uidnext: 1,
+                highestmodseq: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let mut t = MockTransport::new(MockMailbox {
+            name: "[Gmail]/Sent Mail".into(),
+            uidvalidity: 1,
+            uidnext: 1,
+            ..Default::default()
+        });
+        let params = SubmitParams {
+            from_email: "me@gmail.com".into(),
+            to: vec![Addr {
+                name: None,
+                email: "them@example.org".into(),
+            }],
+            cc: vec![],
+            subject: "AutoSent".into(),
+            body_text: "body".into(),
+            in_reply_to: None,
+            references: None,
+        };
+        let raw = compose(&params).unwrap();
+        record_sent(&mut t, &store, gmail_acc, 7, &params, None, &raw).unwrap();
+        assert_eq!(t.active_mailbox().messages.len(), 0, "Gmail skips APPEND");
+
+        // Non-autosave provider whose IMAP APPEND fails still mirrors locally.
+        let yahoo_acc = dao::add_account(
+            store.conn(),
+            &NewAccount {
+                provider: "yahoo",
+                email: "me@yahoo.com",
+                display_name: None,
+                auth_type: "app_password",
+                credential_ref: "cracktivity.test.smtp.yahoo_fail",
+                imap_host: None,
+                imap_port: None,
+                smtp_host: None,
+                smtp_port: None,
+            },
+        )
+        .unwrap();
+        dao::upsert_folder(
+            store.conn(),
+            yahoo_acc,
+            "Sent",
+            Some("sent"),
+            &crate::store::dao::FolderUpsert {
+                uidvalidity: 1,
+                uidnext: 1,
+                highestmodseq: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let mut failing = MockTransport::new(MockMailbox {
+            name: "WrongBox".into(),
+            uidvalidity: 1,
+            uidnext: 1,
+            ..Default::default()
+        });
+        record_sent(&mut failing, &store, yahoo_acc, 8, &params, None, &raw)
+            .expect("APPEND error after SMTP accept is non-fatal");
+        let mirrored: i64 = store
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM messages WHERE account_id = ?1",
+                [yahoo_acc],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(mirrored, 1);
+        assert!(is_auto_sent_provider("gmail", ""));
+        assert!(is_auto_sent_provider("generic", "smtp.zoho.com"));
+        assert!(!is_auto_sent_provider("icloud", "smtp.mail.me.com"));
+        crate::platform::keyring::init();
+        let _ = crate::platform::keyring::delete_secret(target);
+    }
+
+    #[test]
+    fn reply_headers_sets_references_to_message_id_when_references_raw_is_null() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = "cracktivity.test.smtp.reply_headers";
+        let store = Store::open(dir.path(), target).unwrap();
+        let acc = dao::add_account(
+            store.conn(),
+            &NewAccount {
+                provider: "icloud",
+                email: "me@example.com",
+                display_name: None,
+                auth_type: "app_password",
+                credential_ref: target,
+                imap_host: None,
+                imap_port: None,
+                smtp_host: None,
+                smtp_port: None,
+            },
+        )
+        .unwrap();
+        let inbox = dao::upsert_folder(
+            store.conn(),
+            acc,
+            "INBOX",
+            Some("inbox"),
+            &crate::store::dao::FolderUpsert {
+                uidvalidity: 1,
+                uidnext: 1,
+                highestmodseq: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        dao::insert_messages(
+            store.conn(),
+            acc,
+            inbox.id,
+            &[
+                dao::NewMessage {
+                    uid: 1,
+                    message_id: Some("<solo@x>".into()),
+                    references_raw: None,
+                    ..Default::default()
+                },
+                dao::NewMessage {
+                    uid: 2,
+                    message_id: Some("<chain@x>".into()),
+                    references_raw: Some("<root@x>".into()),
+                    ..Default::default()
+                },
+            ],
+        )
+        .unwrap();
+
+        let (irt1, refs1) = reply_headers(store.conn(), Some("<solo@x>"));
+        assert_eq!(irt1.as_deref(), Some("<solo@x>"));
+        assert_eq!(refs1.as_deref(), Some("<solo@x>"));
+
+        let (irt2, refs2) = reply_headers(store.conn(), Some("<chain@x>"));
+        assert_eq!(irt2.as_deref(), Some("<chain@x>"));
+        assert_eq!(refs2.as_deref(), Some("<root@x> <chain@x>"));
+
         crate::platform::keyring::init();
         let _ = crate::platform::keyring::delete_secret(target);
     }

@@ -1,4 +1,4 @@
-**Status:** in development. Phases 0-4 are built (encrypted local store, IMAP sync, Important/Other triage, notch panel, keyboard-first UI, compose/send via SMTP with a Sent copy, "Waiting for Reply" follow-ups, subscription cleanup with one-click RFC 8058 unsubscribe + Undo, tracker blocking with a per-sender image allowlist, the opt-in on-device AI with model download/tiering/BYO keys, and the built-in MCP server with its safety gates, see [plan.md](plan.md)). Phase 5 and 6 polish (release signing, the signed updater, the QA matrix) is the remaining tail. Development builds only, no signed installer yet.
+**Status:** in development. Phases 0-11 are built (encrypted local store, multi-folder IMAP sync & IDLE, Gmail threading, Important/All triage, unified VS Code–style `#in:` search bar, invite-only Calendar + RSVP, compose/send with Undo Send & From picker, Follow-ups, Subscription cleanup, tracker blocking + proxy-fetched remote images on by default, ChatGPT sign-in & multi-provider BYO/local AI, four-region mail shell with streamlined Gmail App Password login, and built-in MCP server; see [plan.md](plan.md)). Release code-signing and the signed updater remain for Phase 6. Development builds only, no signed installer yet.
 
 To build with the AI sidecar, fetch the pinned llama.cpp build once (`node scripts/fetch-llama.mjs`; the tag is recorded in [decisions.md](decisions.md) D-030). Without it, everything except AI inference works.
 
@@ -75,6 +75,6 @@ The architecture lives in [spec.md](spec.md). If you are an AI agent working in 
 
 ## License
 
-MIT. Third-party assets that ship inside the binary (Lucide icons) and the
+MIT. Third-party assets that ship inside the binary (`@fluentui/react-icons`) and the
 on-demand AI models carry their own licenses, listed in
 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

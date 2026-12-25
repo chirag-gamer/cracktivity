@@ -35,9 +35,9 @@ Rules: only the mail engine and the AI engine may open outbound sockets (allowli
 cracktivity/
 ├── README.md · prd.md · spec.md · plan.md · decisions.md · AGENTS.md
 ├── src/                      # React + TS (main window + panel pages)
-│   ├── main/                 # three-pane app
+│   ├── main/                 # three-pane app, Smart View folders, VS Code search, Settings modal
 │   ├── panel/                # notch dropdown app
-│   ├── shared/               # components, ipc client, i18n strings
+│   ├── shared/               # Warm Dark+/Light theme, @fluentui/react-icons wrapper, UI primitives, IPC client, strings
 │   └── tests/                # vitest (mockIPC)
 ├── src-tauri/
 │   ├── src/
@@ -114,11 +114,11 @@ Per account, per folder, one tokio task. Transport behind the `MailTransport` tr
 **Required server capabilities:** IDLE, UIDPLUS, MOVE, SPECIAL-USE, LIST-EXTENDED, NAMESPACE, SASL-IR, ENABLE. **Used if present:** QRESYNC/CONDSTORE, SORT, THREAD, UTF8=ACCEPT, COMPRESS=DEFLATE. Capability probe result cached per account.
 
 1. **Connect & auth** (XOAUTH2 or LOGIN with app password), TLS via rustls.
-2. **Folder discovery:** `LIST` with SPECIAL-USE; map roles; detect UIDVALIDITY changes → on change: drop UID-keyed rows for that folder, re-baseline (FR-8 no-data-loss rule: messages are re-fetched, not lost).
-3. **Initial backfill:** fetch newest N (backfill_days) in batches of 500: `UID FETCH <range> (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES REPLY-TO LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST)])`. Always `.PEEK` (never set `\Seen` implicitly). `X-GM-THRID` is not a header — it is a Gmail FETCH item that generic HEADER.FIELDS cannot retrieve; fetch it extension-side when the server models it (D-019), else JWZ covers Gmail correctly. Write in transactions of 500; UI shows progress; kill-safe (resumable via highest_uid).
-4. **Steady state:** if IDLE: idle with 25-min self-renew; on untagged EXISTS → fetch new range (same header-only fetch); on FLAGS/FETCH events → update rows. If no IDLE (Outlook fallback): poll every 90 s. *(v1 driver ships the 90-s polling path only — io-imap's eventful `watch_mailbox` IDLE remains future work, D-019/D-026.)* **Expunge/flag reconciliation without QRESYNC:** every 5 min (and after each IDLE burst), `UID SEARCH ALL` diff vs. local highest set + `FETCH (UID FLAGS)` snapshot diff. With QRESYNC: `SELECT ... (QRESYNC (last_uidvalidity highestmodseq))` and apply vanished/changed sets.
-5. **Body fetch:** on open + prefetch of text parts for the 10 newest unread in the active view. Attachment blobs only on explicit save (FR-10).
-6. **Send path:** SMTP submission (STARTTLS 587 or implicit TLS 465 per provider matrix); on success, IMAP APPEND to the Sent folder with `\Seen` + date (FR-18); Outbox rows are retried with backoff; failure reasons surfaced (FR-5).
+2. **Folder discovery:** `LIST` with case-insensitive SPECIAL-USE attribute mapping (`\Sent`, `\Drafts`, `\Trash`, `\Junk`, `\Archive`, `\All`, `\Flagged`, `\Important`), `\Noselect` filtering (e.g. `[Gmail]`), and provider fallback names (`Sent Items`, `Deleted Items`, `Junk Email`, `Bulk Mail`, `[Gmail]/*`); detect UIDVALIDITY changes → on change: drop UID-keyed rows for that folder, re-baseline (FR-8 no-data-loss rule: messages are re-fetched, not lost). Multi-folder `sync_cycle` syncs `INBOX` plus mapped `[Sent, Drafts, Archive, All, Junk, Trash]` roles per cycle; UI queries (`thread_list_in_folder`, `thread_messages_for_view`) derive Archive cleanly from Gmail `\All` minus Inbox/Trash/Junk/Drafts and deduplicate `(account_id, message_id)` copies across `All Mail`.
+3. **Initial backfill:** fetch newest N (backfill_days) in batches of 500 using explicit IMAP `UID` (`MessageDataItem::Uid`, never response sequence numbers): `UID FETCH <range> (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES REPLY-TO LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST)])`. Empty UID gap windows advance the backfill cursor down to UID 1 rather than terminating early. Always `.PEEK` (never set `\Seen` implicitly). `X-GM-THRID` is not a header — it is a Gmail FETCH item that generic HEADER.FIELDS cannot retrieve; fetch it extension-side when the server models it (D-019), else JWZ covers Gmail correctly. Write in transactions of 500; UI shows progress; kill-safe (resumable via highest_uid).
+4. **Steady state:** if IDLE: idle with 25-min self-renew; on untagged EXISTS → fetch new range (same header-only fetch); on FLAGS/FETCH events → update rows. If no IDLE (Outlook fallback): poll every 90 s. Before `fetch_missing_bodies`, explicitly `SELECT` the target folder (`INBOX`) so prior `Sent` sync never mis-selects the mailbox. *(v1 driver ships the 90-s polling path only — io-imap's eventful `watch_mailbox` IDLE remains future work, D-019/D-026.)* **Expunge/flag reconciliation without QRESYNC:** every 5 min (and after each IDLE burst), `UID SEARCH ALL` diff vs. local highest set + `FETCH (UID FLAGS)` snapshot diff. With QRESYNC: `SELECT ... (QRESYNC (last_uidvalidity highestmodseq))` and apply vanished/changed sets.
+5. **Body fetch:** single-UID fetch (`{uid}`, never `{uid}:*`) on open + prefetch of text parts for the 10 newest unread in the active view. Attachment blobs only on explicit save (FR-10).
+6. **Send path:** SMTP submission (STARTTLS 587/25 or implicit TLS 465, `PLAIN`/`LOGIN` or refreshed `XOAUTH2` SASL token); immediately on SMTP acceptance record local `"sent"` mirror + delete Draft and mark Outbox sent; skip remote IMAP `APPEND` for auto-saving providers (`gmail`, `zoho`) and perform best-effort remote `APPEND` on others without failing an already-delivered send (FR-18); Outbox rows are retried with backoff; failure reasons surfaced (FR-5).
 
 Threading: JWZ over `message_id`/`in_reply_to`/`references` + subject normalization (`re:|fwd:|fw:|aw:|sv:|odp:` etc., case/punct-insensitive); `X-GM-THRID` short-circuits when present (D-010).
 
@@ -126,14 +126,15 @@ Threading: JWZ over `message_id`/`in_reply_to`/`references` + subject normalizat
 
 | Provider | v1 path | Storage |
 |---|---|---|
-| Gmail (personal) | App password (2SV required; guided flow links google.com/apppasswords) | Credential Manager |
-| Outlook.com | OAuth2 XOAUTH2; scopes `IMAP.AccessAsUser.All SMTP.Send offline_access`; loopback redirect; Entra app registration owned by project | Credential Manager (refresh token ≤ 2.5 KB — fits blob cap) |
-| iCloud | App-specific password | Credential Manager |
+| Gmail (personal) | App password (ASCII spaces normalized away; guided flow links google.com/apppasswords) **plus** optional PKCE Desktop OAuth2 (`https://mail.google.com/` + `XOAUTH2`) | Credential Manager |
+| Outlook.com | OAuth2 XOAUTH2; scopes `IMAP.AccessAsUser.All SMTP.Send offline_access`; loopback redirect; Entra app registration | Credential Manager (refresh token ≤ 2.5 KB — fits blob cap) |
+| iCloud | App-specific password (ASCII spaces normalized) | Credential Manager |
 | Zoho | App password (IMAP enabled in Zoho settings) | Credential Manager |
 | Yahoo | App password | Credential Manager |
-| Generic IMAP | Password | Credential Manager |
+| Generic IMAP | Password (`ssl` 993 or `starttls` 143) + custom SMTP host/port/username | Credential Manager |
+| ChatGPT SIWC (AI plan) | OpenAI dynamic PKCE OAuth (`chatgpt.tokens.use.direct`, `urn:uuid:...` `ext_agent_host_id`) | DPAPI-encrypted atomic file (`chatgpt-siwc.dpapi`, bypasses 2560 B `CredWriteW` cap) |
 
-Implementation: `keyring-core` + `windows-native-keyring-store` 1.1 (CredWriteW/CredReadW generic credentials, persist=Local, one entry per secret; never share entries across threads). SQLCipher DEK: random 32 bytes → `CryptProtectData` (user scope) → wrapped blob in Credential Manager → decrypted in memory at DB open. DPAPI orphan recovery in §11.
+Pre-flight verification: `add_account` and `test_account_connection` authenticate both IMAP and SMTP prior to persisting credentials/account rows. Implementation: `keyring-core` + `windows-native-keyring-store` 1.1 (CredWriteW/CredReadW generic credentials, persist=Local, one entry per secret; never share entries across threads). SQLCipher DEK: random 32 bytes → `CryptProtectData` (user scope) → wrapped blob in Credential Manager → decrypted in memory at DB open. DPAPI orphan recovery in §11.
 
 ## 6. AI subsystem
 
@@ -183,23 +184,26 @@ Settings toggle → kill child processes, clear engines, hide UI affordances. No
 - v1 scope (D-026/D-025): the panel hides fully instead of resting as a notch strip (`set_ignore_cursor_events` unused); quick actions ship archive/mark-read — "reply" deep-links into the main window until compose lands.
 - Verification gate (Phase 3): transparent-panel perf on low-end hardware; if bad, opaque panel with themed background (decision recorded then).
 
-## 8. Mail rendering & tracker blocking (D-014)
+## 8. Mail rendering & tracker blocking (D-014, D-055, D-057)
 
-Pipeline (Rust, on body open; result cached per message). *(v1 scope, D-026/D-028: a single ammonia pass implements steps 1+2's blocking and step 3 — block ALL remote images with a count, strip `utm_*`/click-ids — and wraps the output with a CSP meta plus `<base target="_blank">` (sandbox makes links inert). The `lol_html` `data-blocked-src` placeholder, tracker-list matching, per-sender image allowlist and the local image proxy arrive with "Show images" in Phase 4; the v1 render is computed on open, not cached.)*
-1. `ammonia` whitelist: strip `script, style, iframe, form, object, embed, meta, link, base`; drop all `on*` attributes, `javascript:`/`data:` hrefs; force `rel="noopener noreferrer"`.
-2. `lol_html` pass: remote `img[src|srcset]` → `data-blocked-src` placeholder + increment `tracking_count` (pixel heuristics: 1×1 dimensions, known tracker domains from bundled list); `cid:` → local attachment scheme.
-3. Link cleaning: strip `utm_*`, `fbclid`, `gclid`, `mc_eid`, `msclkid`, known redirect-tracker prefixes (bundled `blocklist` table; update channel opt-in).
-4. Render: sandboxed iframe in the reader — `sandbox=""` (no scripts, no same-origin), CSP `default-src 'none'; img-src data: <app-scheme>`.
-5. Overrides: per-message "Show images" (fetches remote images through the app's HTTP client with no referer; honest IP note in tooltip); per-sender allowlist persisted in `sender_stats`.
+Pipeline (Rust `render::render_document_opts`, on body open):
+1. `<style>` blocks are lifted prior to HTML sanitization, filtered by `render::css::sanitize_css` (dropping `@import`, `expression`, `behavior`, `position: fixed/sticky`; rewriting `url()` via proxy/`cid:` or `none`), and re-inlined safely. Inline `style`, `class`, and layout table attributes are kept.
+2. `ammonia` whitelist strips `script, iframe, form, object, embed, meta, link, base` and `on*` handlers, rejecting `javascript:` / unsafe `data:` hrefs and forcing `rel="noopener noreferrer"`.
+3. `lol_html` pass:
+   - `cid:` references resolve to stored `inline_parts` `data:` URIs.
+   - Tracker heuristics (1×1 pixel hints or bundled tracker domains) always block tracking pixels (`data-blocked-src`, incrementing `tracking_count` and `blocked_images`).
+   - Non-tracker remote images (`img[src]`, `[background]`) auto-load by default through the loopback image proxy (`render/proxy.rs`, no `Referer` or cookies, `User-Agent` set, raster magic-byte sniff for `octet-stream` CDNs, 10 MB cap) when `mail.auto_load_remote_images` is `true` (default) or the sender is allowlisted in `sender_stats`; when disabled, they are withheld until explicit `"Load images"` or `"Always for this sender"`.
+4. Link cleaning: strips `utm_*`, `fbclid`, `gclid`, `mc_eid`, `msclkid`, redirect-tracker params.
+5. Render: `sandbox="allow-same-origin"` iframe without `allow-scripts` on a paper surface (optional `mail.dark_adapt`), auto-sized to parent scroll with hover URL chip, domain-mismatch warning, and `open_external_url` dispatch (`http`/`https`/`mailto` only).
 
-Known limits (documented in-product, NFR-10): allowed images leak IP; click-tracker redirects fire in the external browser for unknown trackers; novel pixels pass heuristics.
+Known limits (documented in-product, NFR-10): allowed remote images contact the image host through the proxy (exposing client IP); click-tracker redirects fire in the external browser for unknown trackers; novel pixels pass heuristics.
 
 ## 9. MCP server (D-012)
 
 - Runtime: `rmcp` 3.9 (lockfile; `"3.8"` = `^3.8`, corrected per review round 1) with features `["server", "transport-io"]` (`transport-io` is not a default — D-033), tool macros + `rmcp::schemars`; `ServerHandler::get_info` returns `ServerConfig` (3.x shape). Role dispatch in `main.rs`: `--mcp` → skip all GUI/window/tray init; log to stderr only.
-- Tools: `list_inboxes`, `list_recent_emails{inbox_id?,limit?,since?}`, `search_emails{query,inbox_id?,after?,before?,limit?}`, `read_thread{thread_id}` (plain text only), `summarize_thread{thread_id}`, `create_draft{...}` → `draft_id`, gated pair `preview_send{draft_id}` → `send_draft{draft_id, confirm_token}`.
+- Tools: `list_inboxes`, `list_recent_emails{inbox_id?,limit?,since?}`, `search_emails{query,inbox_id?,after?,before?,limit?}`, `read_thread{thread_id}` (plain text only), `summarize_thread{thread_id}`, `create_draft{...}` → `draft_id`, `mark_read`, `star_message`, `archive_message`, gated pair `preview_send{draft_id}` → `send_draft{draft_id, confirm_token}`, each carrying MCP `2026-07-28` `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `openWorldHint`).
 - Safety: read-only default; Settings → MCP gates sends; single-use confirm token bound to a SHA-256 fingerprint of the previewed content; per-hour send rate limit; audit_log rows for every mutation; Spam/Trash excluded from all tool output; verification-code-like strings redacted; bodies fenced `<untrusted_mail_body nonce=…>` with escaped closing tags.
-- One-click registration: writes/merges `claude_desktop_config.json`, `~/.claude.json` (Claude Code), `~/.codex/config.toml`, `~/.cursor/mcp.json` — always with a `.bak` backup and a UI diff preview.
+- One-click registration + universal prompt: writes/merges `claude_desktop_config.json`, `~/.claude.json` (Claude Code), `~/.codex/config.toml` (with Windows backslash escaping), `~/.cursor/mcp.json` — always with a `.bak` backup — plus a one-click copyable Universal Subagent Prompt tailored with the resolved executable path and safety rules.
 - Test: handshake against rmcp client (2026-07-28) AND a handshake-era client fixture; GUI + MCP concurrently.
 
 ## 10. Security constraints
@@ -242,6 +246,23 @@ Cold start → interactive ≤ 3 s warm / ≤ 6 s cold (SSD, 8 GB box). List ren
 | L7 AI | tiny GGUF (SmolLM2-135M / Qwen3-0.6B), greedy decode, golden files; contract tests for ChatEngine wire formats | prompts, schema outputs, adapter contracts | golden each PR; live nightly |
 
 E2E scope note (FR coverage): L5 scripts assert FR-20 dialog, FR-28 panel behavior (DOM side), FR-30 keyboard actions, FR-31 tray actions via exposed commands, FR-27 MCP settings flow. Native-level assertions (Alt-Tab absence, hotkey under focus) are L6.
+
+## 14a. Phase 11 & post-Phase-11 changes (D-055, D-056, D-057)
+
+- §3: migrations 7 (`x_gm_msgid`, `folders.server_unseen/server_messages`, `accounts.initials/notify_mode/last_error_kind`, `drafts.send_after`, `thread_state`, `thread_summaries`, `inline_parts`) and 8 (`calendar_events`); the runner wraps SQL + Rust repair (`store::repair`) in one transaction; `messages.headers_json` persists `content-type` for invite body prefetch; `queries::folder_counts` (standard six folders + Waiting for Reply) and `queries::custom_folders` (excluding special roles + `[Gmail]/…` system folders), and `queries::thread_list_custom_folder` added.
+- §4: headers decoded via mail-parser (RFC 2047) with `"CONTENT-TYPE"` added to `HEADER_FIELDS`; `fetch_body` requests `MessageDataItemName::Uid`, prefers exact UID match, and accepts a sole UID-less `BodyExt` entry; `mime::body_from_raw` falls back across non-attachment `text/html`/`text/plain` parts and `store_fetched_body` stores `Some("")` for empty/attachment-only MIME payloads so `has_body` latches cleanly; mismatching Message-IDs are rejected; `sync_cycle` prefetches newest 50 missing `INBOX` bodies and up to 25 missing bodies on synced `Sent`/`Drafts`/`Archive`/`All` folders; fetch-on-open command `fetch_message_body`; `X-GM-EXT-1` servers issue raw `UID FETCH (UID X-GM-THRID X-GM-MSGID)` so Gmail threads short-circuit JWZ (`gm:<thrid>`) and search/list dedup prefers `x_gm_msgid`; orphan subject fallback restricted to `Re:`/`Fwd:` with a shared participant within 30 days; `STATUS (MESSAGES UNSEEN)` fetched before `SELECT`; second-connection IMAP IDLE (`mail::idle::IdleHandle` over `io_imap::watch_mailbox`, 2s `IdleDebouncer`, 25m reset, bounded backoff); 1s background `SchedulerHandle` (`mail::scheduler`) delivering `drafts.send_after` queued sends (with close confirmation `quit-with-pending-sends` / `flush_pending_sends` / `force_quit_app`).
+- §5: streamlined Gmail App Password primary onboarding with collapsible `Advanced Settings` (provider picker, Google/Outlook OAuth Client ID/Secret + `oauth_reauth_account`, custom IMAP/SMTP endpoints via `update_account_endpoints`), pre-socket `validate_account_config` (`smtp.*` rejection), optional-folder sync isolation, and scoped offline/auth banners (`Retry` / `Sign in again` / `Edit` / `Disable` / `Remove`). SIWC (`ai::siwc`) hardens `id_token` validation (`iss`, `aud`, `exp`, `nonce`), appends `login_hint`/`id_token_hint` on re-auth, rejects callback `client_id` mismatch, supports 180s loopback timeout + `cancel_connect`, and clears dead refresh/access tokens while keeping `host_id` + `client_id` on auth failure. Keyring unit tests wrap test entries in RAII `TestCred`.
+- §6: AI failures use `AiEvent::Error {kind,message,action}`; HTTP uses connect 15 s / first byte 60 s / total 180 s; summaries cached per thread fingerprint; prompts use HTML-free, deduplicated transcripts; OpenAI Responses error codes mapped cleanly in `ai::errors`. Custom endpoints support explicit per-provider `allowInsecureHttp` switch (confirm modal + `"Not encrypted"` badge) and `ModelInfo` context length / reasoning capability pills. Minimal 17-file `llama-server.exe` CPU runtime closure (36.8 MB raw, <40 MB installer gate) listed explicitly in `tauri.conf.json` (`bundle.resources`), with `AiStatus.engine_present` surfaced in Settings Local AI card.
+- §7 & UX: four regions — `AccountRail` (`All Inboxes`, `Calendar`, divider, account tiles, `+`, Settings; Snooze removed in D-057) → collapsible (`[` / `<1100px`) folder pane (`AccountPane` with `folderCounts`, `Folders`/`Labels`, arrow-key navigation) → `MessageList` → `Reader` (inline `InviteCard` + right-side action buttons); `F6` / `Shift+F6` pane focus cycling and `Ctrl+0` All Inboxes; Calendar replaces right three regions and supports `calendar_refresh` prefetch; `tauri-plugin-prevent-default 6` suppresses default WebView menus (`default_context_menus(false)`) in favor of accessible WAI-ARIA `ContextMenu` (text inputs Cut/Copy/Paste/Select all; email Reply/Reply all/Forward/Archive/Delete `#`/Unread `u`/Star `s`/Move to/Mute `m`/Spam `!`; rail Account menu); Settings adds `Notifications` page + Windows WinRT toasts (`platform::notify` / `tauri-winrt-notification 0.8`), `Appearance → Accounts` customization + Remove action, `mail.dark_adapt`, and `mail.auto_load_remote_images` (default `true`).
+- §8: render v3 (see updated §8 above).
+- §15 Calendar: `calendar` module (`calcard`), occurrences keyed `(account, UID, RECURRENCE-ID)`, RSVP via iMIP REPLY over SMTP, `InviteCard` in `Reader`.
+- §16 Snooze *(Removed in D-057)*: removed across UI, IPC, queries, and scheduler; existing `thread_state` columns kept schema-compatible for zero-migration continuity while unused.
+
+## 14b. Phase 12 architecture additions (D-059..D-062)
+
+- §3: V9 (`idx_messages_folder_sort`, `idx_messages_thrid_folder` + CTE `thread_list_in_folder`), V10 (`accounts.signature`, `templates`, `rules`, `sender_stats.blocked/screened`), V11 (`thread_state.snooze_return_on_reply`, `idx_thread_state_snoozed`).
+- §4: `mail/rules.rs` evaluates local rules on new arrivals (`sync.rs`); `sync.rs` clears active snoozes when `snooze_return_on_reply = 1` on reply arrival; `mail/scheduler.rs` resurfaces due snoozes and flushes `Send Later` scheduled drafts; `smtp::reply_headers` ensures non-NULL `References`.
+- §7 & UX: `dockview-react@8.10.0` `DockShell` (`src/main/workspace/`) hosts 1 pane in Normal mode (`AccountRail` + `AccountPane` visible) or 2–5 whole-mailbox panes in Split mode (rail + folder pane hidden, `GlobalBar` shown, no tabs, 5-pane cap replaces target on drop, Calendar full-window overlay); `Snoozed` returns to `AccountPane` + `FolderDropdown` (no rail entry) with `h` shortcut and shared `timeParse.ts`; `SettingsView` splits into 13 modular sections under `src/main/settings/*.tsx`.
 
 ## 14. Traceability (summary; full matrix in plan.md)
 

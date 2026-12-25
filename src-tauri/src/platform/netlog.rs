@@ -14,6 +14,8 @@ static HOSTS: Mutex<Option<BTreeSet<String>>> = Mutex::new(None);
 // what a session hit, which is the audit surface.
 
 pub const HOST_MS_OAUTH: &str = "login.microsoftonline.com";
+pub const HOST_GOOGLE_ACCOUNTS: &str = "accounts.google.com";
+pub const HOST_GOOGLE_OAUTH: &str = "oauth2.googleapis.com";
 pub const HOST_HUGGINGFACE: &str = "huggingface.co";
 pub const HOST_OPENAI: &str = "api.openai.com";
 pub const HOST_OPENAI_AUTH: &str = "auth.openai.com";
@@ -27,6 +29,8 @@ pub const HOST_LOOPBACK: &str = "127.0.0.1";
 /// provider presets and the AI/OAuth endpoint constants.
 pub const STATIC_EGRESS_HOSTS: &[&str] = &[
     HOST_MS_OAUTH,
+    HOST_GOOGLE_ACCOUNTS,
+    HOST_GOOGLE_OAUTH,
     HOST_HUGGINGFACE,
     HOST_OPENAI,
     HOST_OPENAI_AUTH,
@@ -119,6 +123,8 @@ mod tests {
             // OAuth endpoints (oauth.rs consts).
             host_of(crate::platform::oauth::AUTHORIZE_URL),
             host_of(crate::platform::oauth::TOKEN_URL),
+            host_of(crate::platform::oauth::GOOGLE_AUTHORIZE_URL),
+            host_of(crate::platform::oauth::GOOGLE_TOKEN_URL),
             host_of(crate::ai::siwc::AUTHORIZE_URL),
             host_of(crate::ai::siwc::TOKEN_URL),
             // Pinned model download host (models.rs).

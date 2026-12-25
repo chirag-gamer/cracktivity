@@ -129,4 +129,28 @@ describe("useKeyboard", () => {
     press("y", undefined, input);
     expect(fns.archive).not.toHaveBeenCalled();
   });
+
+  it("skips Enter and single-letter shortcuts when target is a button, link, select, or inside a dialog", () => {
+    const { fns, actions } = makeActions();
+    render(
+      React.createElement(() => {
+        useKeyboard(actions, true, "cracktivity");
+        return React.createElement(
+          "div",
+          null,
+          React.createElement("button", { type: "button" }, "Act"),
+          React.createElement("div", { role: "dialog" }, React.createElement("span", null, "In dialog")),
+        );
+      }),
+    );
+    const btn = document.querySelector("button")!;
+    press("Enter", undefined, btn);
+    press("j", undefined, btn);
+    expect(fns.open).not.toHaveBeenCalled();
+    expect(fns.move).not.toHaveBeenCalled();
+
+    const dlgChild = document.querySelector('[role="dialog"] span') as HTMLElement;
+    press("e", undefined, dlgChild);
+    expect(fns.archive).not.toHaveBeenCalled();
+  });
 });

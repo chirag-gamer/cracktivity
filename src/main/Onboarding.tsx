@@ -9,20 +9,20 @@
 import { useState } from "react";
 import { Checkbox } from "@fluentui/react-components";
 import {
-  ArrowLeft,
-  ArrowRight,
-  Check,
-  Cpu,
-  HardDrive,
-  Lock,
-  Mail,
-  Monitor,
-  Moon,
-  ShieldCheck,
-  Sparkles,
-  Sun,
-  Zap,
-} from "lucide-react";
+  IconArrowLeft,
+  IconArrowRight,
+  IconCheck,
+  IconCpu,
+  IconDesktop,
+  IconFlash,
+  IconHardDrive,
+  IconLock,
+  IconMail,
+  IconMoon,
+  IconShield,
+  IconSparkle,
+  IconSun,
+} from "../shared/icons";
 import { ipc } from "../shared/ipc";
 import { S } from "../shared/strings";
 import { useThemeChoice, type ThemeChoice } from "../shared/theme";
@@ -81,7 +81,12 @@ export function OnboardingDialog({
   const stepIndex = step === "ai" ? 1 : step === "look" ? 2 : 3;
 
   return (
-    <div className="overlay" role="dialog" aria-modal="true" data-testid="onboarding">
+    <div
+      className="overlay dialog-blur-backdrop"
+      role="dialog"
+      aria-modal="true"
+      data-testid="onboarding"
+    >
       <div className="ob-card">
         <div className="ob-progress" aria-hidden="true">
           <i
@@ -98,7 +103,7 @@ export function OnboardingDialog({
               className={`ob-step-pill${step === "ai" ? " is-active" : " is-done"}`}
             >
               <span className="ob-step-num">
-                {stepIndex > 1 ? <Check size={10} /> : "1"}
+                {stepIndex > 1 ? <IconCheck size={10} /> : "1"}
               </span>
               <span>Private AI</span>
             </span>
@@ -109,7 +114,7 @@ export function OnboardingDialog({
               }`}
             >
               <span className="ob-step-num">
-                {stepIndex > 2 ? <Check size={10} /> : "2"}
+                {stepIndex > 2 ? <IconCheck size={10} /> : "2"}
               </span>
               <span>Appearance</span>
             </span>
@@ -128,7 +133,7 @@ export function OnboardingDialog({
           <>
             <div className="ob-hero-row">
               <div className="ob-logo" aria-hidden="true">
-                <Sparkles size={22} />
+                <IconSparkle size={22} />
               </div>
               <div>
                 <div className="ob-eyebrow">LOCAL-FIRST INTELLIGENCE</div>
@@ -140,21 +145,21 @@ export function OnboardingDialog({
 
             <div className="ob-feature-grid">
               <div className="ob-feature-item">
-                <Cpu size={15} className="ob-feature-icon" />
+                <IconCpu size={15} className="ob-feature-icon" />
                 <div>
                   <strong>100% On-Device</strong>
                   <span>Runs locally via llama.cpp with zero cloud calls</span>
                 </div>
               </div>
               <div className="ob-feature-item">
-                <HardDrive size={15} className="ob-feature-icon" />
+                <IconHardDrive size={15} className="ob-feature-icon" />
                 <div>
                   <strong>Compact Footprint</strong>
                   <span>Hardware-matched local model with SHA-256 verification</span>
                 </div>
               </div>
               <div className="ob-feature-item">
-                <Lock size={15} className="ob-feature-icon" />
+                <IconLock size={15} className="ob-feature-icon" />
                 <div>
                   <strong>Strict Opt-In</strong>
                   <span>Disable anytime in Settings; zero files if declined</span>
@@ -189,13 +194,13 @@ export function OnboardingDialog({
                   data-testid="onboarding-accept"
                 >
                   <span>{enabled ? S.onboardingAccept : S.onboardingDecline}</span>
-                  <ArrowRight size={14} />
+                  <IconArrowRight size={14} />
                 </button>
               </div>
             )}
 
             <p className="ob-footnote">
-              <ShieldCheck size={14} />
+              <IconShield size={14} />
               <span>{S.onboardingPrivacy}</span>
             </p>
           </>
@@ -206,11 +211,11 @@ export function OnboardingDialog({
             <div className="ob-hero-row">
               <div className="ob-logo" aria-hidden="true">
                 {choice === "light" ? (
-                  <Sun size={22} />
+                  <IconSun size={22} />
                 ) : choice === "dark" ? (
-                  <Moon size={22} />
+                  <IconMoon size={22} />
                 ) : (
-                  <Monitor size={22} />
+                  <IconDesktop size={22} />
                 )}
               </div>
               <div>
@@ -227,32 +232,32 @@ export function OnboardingDialog({
                   {
                     c: "dark" as ThemeChoice,
                     label: S.themeDark,
-                    sub: "Deep carbon surfaces with crisp contrast",
-                    rail: "#0a0b0e",
-                    list: "#0d0f14",
-                    reader: "#090a0d",
-                    card: "#181b24",
-                    accent: "#2563eb",
+                    sub: "Warm VS Code charcoal with muted slate accents",
+                    rail: "#181715",
+                    list: "#1F1D1B",
+                    reader: "#22201E",
+                    card: "#2C2926",
+                    accent: "#3A6B94",
                   },
                   {
                     c: "light" as ThemeChoice,
                     label: S.themeLight,
-                    sub: "High-key daylight palette for bright rooms",
-                    rail: "#f4f5f8",
-                    list: "#ffffff",
-                    reader: "#fafbfc",
-                    card: "#e9eef8",
-                    accent: "#1d4ed8",
+                    sub: "Warm high-legibility palette for bright rooms",
+                    rail: "#F3F1ED",
+                    list: "#FAF8F5",
+                    reader: "#FFFFFF",
+                    card: "#E4ECF4",
+                    accent: "#2F5F87",
                   },
                   {
                     c: "system" as ThemeChoice,
                     label: S.themeSystem,
                     sub: "Follows your Windows theme automatically",
-                    rail: "linear-gradient(135deg, #0a0b0e 50%, #f4f5f8 50%)",
-                    list: "#14171f",
-                    reader: "#ffffff",
-                    card: "#2563eb",
-                    accent: "#3b82f6",
+                    rail: "linear-gradient(135deg, #181715 50%, #F3F1ED 50%)",
+                    list: "#1F1D1B",
+                    reader: "#FAF8F5",
+                    card: "#3A6B94",
+                    accent: "#6DA4D4",
                   },
                 ]
               ).map((t) => (
@@ -295,7 +300,7 @@ export function OnboardingDialog({
                 className="link-button"
                 onClick={() => setStep("ai")}
               >
-                <ArrowLeft size={14} />
+                <IconArrowLeft size={14} />
                 <span>Back</span>
               </button>
               <button
@@ -304,7 +309,7 @@ export function OnboardingDialog({
                 onClick={() => setStep("account")}
               >
                 <span>{S.onboardingNext}</span>
-                <ArrowRight size={14} />
+                <IconArrowRight size={14} />
               </button>
             </div>
           </>
@@ -314,10 +319,10 @@ export function OnboardingDialog({
           <>
             <div className="ob-hero-row">
               <div className="ob-logo" aria-hidden="true">
-                <Mail size={22} />
+                <IconMail size={22} />
               </div>
               <div>
-                <div className="ob-eyebrow">DIRECT IMAP / SMTP</div>
+                <div className="ob-eyebrow">GMAIL &amp; IMAP / SMTP</div>
                 <h2 className="ob-title">{S.addAccountTitle}</h2>
               </div>
             </div>
@@ -326,6 +331,7 @@ export function OnboardingDialog({
 
             <div className="ob-provider-badges" aria-label="Supported providers">
               <span className="ob-provider-chip">Gmail</span>
+              <span className="ob-provider-chip">Outlook</span>
               <span className="ob-provider-chip">iCloud Mail</span>
               <span className="ob-provider-chip">Zoho Mail</span>
               <span className="ob-provider-chip">Yahoo Mail</span>
@@ -333,7 +339,7 @@ export function OnboardingDialog({
             </div>
 
             <div className="ob-security-box">
-              <ShieldCheck size={16} className="ob-security-box__icon" />
+              <IconShield size={16} className="ob-security-box__icon" />
               <div className="ob-security-box__text">
                 <strong>Protected by Windows Credential Manager &amp; DPAPI</strong>
                 <span>
@@ -349,7 +355,7 @@ export function OnboardingDialog({
                 className="link-button"
                 onClick={() => setStep("look")}
               >
-                <ArrowLeft size={14} />
+                <IconArrowLeft size={14} />
                 <span>Back</span>
               </button>
               <div className="ob-actions-right">
@@ -367,14 +373,14 @@ export function OnboardingDialog({
                   onClick={onAddAccount}
                   data-testid="onboarding-add-account"
                 >
-                  <Zap size={14} />
+                  <IconFlash size={14} />
                   <span>{S.addAccount}</span>
                 </button>
               </div>
             </div>
 
             <p className="ob-footnote">
-              <Sparkles size={14} />
+              <IconSparkle size={14} />
               <span>{S.onboardingDoneHint}</span>
             </p>
           </>

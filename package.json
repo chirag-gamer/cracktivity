@@ -1,7 +1,7 @@
 {
   "name": "cracktivity",
   "private": true,
-  "version": "0.1.0",
+  "version": "1.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -15,9 +15,10 @@
   },
   "dependencies": {
     "@fluentui/react-components": "^9.75.1",
+    "@fluentui/react-icons": "^2.0.346",
     "@tanstack/react-virtual": "^3.14.26",
     "@tauri-apps/api": "^2.12.4",
-    "lucide-react": "^1.70.0",
+    "dockview-react": "8.10.0",
     "react": "^19.2.0",
     "react-dom": "^19.2.0"
   },

@@ -8,7 +8,7 @@
  */
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Check, ChevronDown, X } from "lucide-react";
+import { IconCheck, IconChevronDown, IconDismiss } from "./icons";
 
 export type ButtonVariant =
   | "primary"
@@ -110,7 +110,7 @@ export const IconButton = React.forwardRef<HTMLButtonElement, IconButtonProps>(
       label,
       variant = "ghost",
       size = "sm",
-      pill = true,
+      pill = false,
       active = false,
       badge,
       className = "",
@@ -240,18 +240,18 @@ export function StatusDot({
 }
 
 /**
- * Deterministic 8-slot avatar palette calibrated for ≥4.5:1 contrast with
- * #ffffff text in both dark and light themes.
+ * Deterministic warm charcoal / steel-slate avatar slots calibrated for WCAG AA/AAA
+ * contrast with the Warm VS Code Dark+ palette.
  */
 const AVATAR_PALETTE: ReadonlyArray<{ bg: string; fg: string }> = [
-  { bg: "linear-gradient(135deg, #2563eb, #4f46e5)", fg: "#ffffff" },
-  { bg: "linear-gradient(135deg, #7c3aed, #6d28d9)", fg: "#ffffff" },
-  { bg: "linear-gradient(135deg, #059669, #047857)", fg: "#ffffff" },
-  { bg: "linear-gradient(135deg, #d97706, #b45309)", fg: "#ffffff" },
-  { bg: "linear-gradient(135deg, #db2777, #be185d)", fg: "#ffffff" },
-  { bg: "linear-gradient(135deg, #0284c7, #0369a1)", fg: "#ffffff" },
-  { bg: "linear-gradient(135deg, #4f46e5, #7e22ce)", fg: "#ffffff" },
-  { bg: "linear-gradient(135deg, #0d9488, #0f766e)", fg: "#ffffff" },
+  { bg: "#3A6B94", fg: "#F4F1EC" },
+  { bg: "#322F2B", fg: "#DDD8D0" },
+  { bg: "#365A58", fg: "#F4F1EC" },
+  { bg: "#2B2825", fg: "#DDD8D0" },
+  { bg: "#4D5F70", fg: "#F4F1EC" },
+  { bg: "#5B4A37", fg: "#F4F1EC" },
+  { bg: "#3E3A35", fg: "#DDD8D0" },
+  { bg: "#2F4E6A", fg: "#F4F1EC" },
 ];
 
 export function extractInitials(raw: string): string {
@@ -376,7 +376,7 @@ export function ToastBanner({
       )}
       {onDismiss && (
         <IconButton label="Dismiss notification" size="xs" onClick={onDismiss}>
-          <X size={13} />
+          <IconDismiss size={13} />
         </IconButton>
       )}
     </div>
@@ -453,23 +453,33 @@ export function UiSelect({
     const trigger = triggerRef.current;
     if (!trigger) return;
     const rect = trigger.getBoundingClientRect();
-    // Inside a dialog the popover is absolutely positioned relative to the
-    // dialog surface; on `document.body` it is fixed relative to the viewport.
-    const containerRect =
-      portalTargetRef.current && portalTargetRef.current !== document.body
-        ? portalTargetRef.current.getBoundingClientRect()
-        : null;
+    const portalSurface = portalTargetRef.current;
+    // A `position: fixed` element is viewport-relative unless a portal
+    // ancestor establishes a containing block via transform/filter/perspective.
+    let containingBlock: HTMLElement | null = null;
+    if (portalSurface && portalSurface !== document.body && typeof getComputedStyle === "function") {
+      const cs = getComputedStyle(portalSurface);
+      if (
+        (cs.transform && cs.transform !== "none") ||
+        (cs.filter && cs.filter !== "none") ||
+        (cs.backdropFilter && cs.backdropFilter !== "none") ||
+        (cs.perspective && cs.perspective !== "none")
+      ) {
+        containingBlock = portalSurface;
+      }
+    }
+    const containerRect = containingBlock ? containingBlock.getBoundingClientRect() : null;
     const offsetLeft = containerRect?.left ?? 0;
     const offsetTop = containerRect?.top ?? 0;
     const viewportH = containerRect?.height ?? (window.innerHeight || 800);
     const viewportW = containerRect?.width ?? (window.innerWidth || 1280);
     const containerBottom = containerRect?.bottom ?? (window.innerHeight || 800);
-    const estimatedHeight = Math.min(280, options.length * 40 + 16);
+    const estimatedHeight = Math.min(360, options.length * 40 + 16);
     const spaceBelow = viewportH - (rect.bottom - offsetTop) - 12;
     const spaceAbove = rect.top - offsetTop - 12;
     const placeAbove = spaceBelow < estimatedHeight && spaceAbove > spaceBelow;
-    const maxHeight = Math.max(120, Math.min(280, placeAbove ? spaceAbove : spaceBelow));
-    const width = Math.max(rect.width, 180);
+    const maxHeight = Math.max(160, Math.min(360, placeAbove ? spaceAbove : spaceBelow));
+    const width = Math.max(rect.width, 220);
     const left = Math.max(
       8,
       Math.min(rect.left - offsetLeft, viewportW - width - 8),
@@ -591,7 +601,7 @@ export function UiSelect({
             <span className="ui-select__trigger-badge">{current.badge}</span>
           )}
         </span>
-        <ChevronDown
+        <IconChevronDown
           size={13}
           className={`ui-select__chevron${open ? " is-open" : ""}`}
         />
@@ -635,7 +645,7 @@ export function UiSelect({
                     {o.badge && (
                       <span className="ui-select__opt-badge">{o.badge}</span>
                     )}
-                    {active && <Check size={13} className="ui-select__check" />}
+                    {active && <IconCheck size={13} className="ui-select__check" />}
                   </span>
                 </button>
               );

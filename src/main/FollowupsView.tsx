@@ -5,7 +5,7 @@
  */
 import { useCallback, useEffect, useState } from "react";
 import { Text } from "@fluentui/react-components";
-import { Clock, Reply } from "lucide-react";
+import { IconClock, IconReply } from "../shared/icons";
 import { ipc } from "../shared/ipc";
 import { S } from "../shared/strings";
 import { Avatar, BadgePill } from "../shared/ui";
@@ -41,7 +41,7 @@ export function FollowupsView({ scope, onFollowUp }: FollowupsViewProps) {
         <div className="pane-list empty">
           <div className="empty-state-inner">
             <div className="empty-icon-tile is-pulsing">
-              <Clock size={20} />
+              <IconClock size={20} />
             </div>
             <div className="empty-title">{S.loading}</div>
           </div>
@@ -51,7 +51,7 @@ export function FollowupsView({ scope, onFollowUp }: FollowupsViewProps) {
         <div className="pane-list empty" role="status">
           <div className="empty-state-inner">
             <div className="empty-icon-tile">
-              <Clock size={20} />
+              <IconClock size={20} />
             </div>
             <div className="empty-title">{S.followupsEmpty}</div>
             <div className="empty-subtitle">
@@ -87,7 +87,7 @@ export function FollowupsView({ scope, onFollowUp }: FollowupsViewProps) {
                   data-testid={`followup-${r.thrid}`}
                   onClick={() => onFollowUp(r)}
                 >
-                  <Reply size={13} />
+                  <IconReply size={13} />
                   <span>{S.writeFollowUp}</span>
                 </button>
               </div>

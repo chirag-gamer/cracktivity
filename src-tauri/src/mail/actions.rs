@@ -121,6 +121,101 @@ pub fn restore_archived(
     Ok(())
 }
 
+/// Moves one message to `target` folder on the server (`UID MOVE`), then mirrors
+/// locally by switching `folder_id` to `target` if synced or dropping the row.
+pub fn move_to_folder(
+    t: &mut dyn MailTransport,
+    store: &Store,
+    message_id: i64,
+    target_folder: &str,
+) -> Result<(), ActionError> {
+    let addr = address_of(store, message_id)?;
+    if addr.folder_name == target_folder {
+        return Ok(());
+    }
+    t.select(&addr.folder_name)?;
+    let new_uid = t.uid_move(&[addr.uid], target_folder)?;
+    let dest_folder_id: Option<i64> = store
+        .conn()
+        .query_row(
+            "SELECT id FROM folders WHERE account_id = ?1 AND name = ?2 LIMIT 1",
+            rusqlite::params![addr.account_id, target_folder],
+            |r| r.get(0),
+        )
+        .ok();
+    match dest_folder_id {
+        Some(fid) if new_uid > 0 => {
+            store.conn().execute(
+                "UPDATE messages SET folder_id = ?2, uid = ?3, updated_at = ?4 WHERE id = ?1",
+                rusqlite::params![message_id, fid, new_uid, dao::now_ms()],
+            )?;
+        }
+        Some(fid) => {
+            // Without COPYUID, avoid UID collisions in destination by dropping local row;
+            // next sync brings it in cleanly under its real server UID, unless empty.
+            let existing: i64 = store
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM messages WHERE folder_id = ?1 AND uid = ?2",
+                    rusqlite::params![fid, addr.uid],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if existing == 0 {
+                store.conn().execute(
+                    "UPDATE messages SET folder_id = ?2, updated_at = ?3 WHERE id = ?1",
+                    rusqlite::params![message_id, fid, dao::now_ms()],
+                )?;
+            } else {
+                queries::delete_message_rows(store.conn(), &[message_id])?;
+            }
+        }
+        None => {
+            queries::delete_message_rows(store.conn(), &[message_id])?;
+        }
+    }
+    Ok(())
+}
+
+/// Resolves a special-use role (`Trash` / `Junk` / `Archive`) via IMAP `LIST`
+/// (with common fallback names for Trash/Junk) and moves `message_id` there.
+pub fn move_to_role(
+    t: &mut dyn MailTransport,
+    store: &Store,
+    message_id: i64,
+    role: crate::mail::transport::SpecialRole,
+) -> Result<(), ActionError> {
+    use crate::mail::transport::SpecialRole;
+    let folders = t.list_folders()?;
+    let target = folders
+        .iter()
+        .find(|f| f.role == Some(role))
+        .or_else(|| {
+            if role == SpecialRole::Archive {
+                folders.iter().find(|f| f.role == Some(SpecialRole::All))
+            } else if role == SpecialRole::Trash {
+                folders.iter().find(|f| {
+                    matches!(
+                        f.name.to_ascii_lowercase().as_str(),
+                        "trash" | "deleted items" | "deleted messages" | "bin"
+                    )
+                })
+            } else if role == SpecialRole::Junk {
+                folders.iter().find(|f| {
+                    matches!(
+                        f.name.to_ascii_lowercase().as_str(),
+                        "junk" | "spam" | "junk email"
+                    )
+                })
+            } else {
+                None
+            }
+        })
+        .map(|f| f.name.clone())
+        .ok_or(ActionError::NoArchiveFolder)?;
+    move_to_folder(t, store, message_id, &target)
+}
+
 /// Moves a message between buckets and teaches the classifier (FR-11 AC:
 /// a later similar message lands in the corrected bucket, D-013 overrides).
 pub fn set_importance(store: &Store, message_id: i64, important: bool) -> Result<(), ActionError> {
@@ -377,5 +472,30 @@ mod tests {
             })
             .unwrap()
             .unwrap()
+    }
+
+    #[test]
+    fn move_to_role_trash_moves_server_and_clears_inbox() {
+        let mut f = fixture("trash");
+        let msg_id: i64 = f
+            .store
+            .conn()
+            .query_row("SELECT id FROM messages LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        f.transport.folders.push(FolderInfo {
+            name: "Trash".into(),
+            role: Some(SpecialRole::Trash),
+            subscribed: true,
+        });
+        f.transport.mailboxes.push(MockMailbox {
+            name: "Trash".into(),
+            uidvalidity: 1,
+            uidnext: 1,
+            ..Default::default()
+        });
+        move_to_role(&mut f.transport, &f.store, msg_id, SpecialRole::Trash).unwrap();
+        assert!(thread_msg_opt(&f.store, msg_id).is_none());
+        assert_eq!(f.transport.mailboxes[0].messages.len(), 0);
+        assert_eq!(f.transport.mailboxes[1].messages.len(), 1);
     }
 }

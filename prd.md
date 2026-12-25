@@ -23,10 +23,10 @@ Primary design reference: [Bloop.email](https://bloop.email/) (macOS) — the cl
 
 ## 3. Non-goals (v1)
 
-- **Gmail OAuth** (Google restricted-scope verification + CASA assessment) — deferred; Gmail works via app password in v1 (D-008).
+- **Gmail OAuth public multi-tenant distribution** (restricted-scope verification + CASA assessment) — Gmail works immediately via app password (`D-008`), with user/build-supplied Desktop OAuth2 (`XOAUTH2`) also supported for personal/self-hosted Cloud projects.
 - Google Workspace accounts and Google Advanced Protection accounts.
-- Snooze, send-later, undo-send (candidate for post-1.0).
-- Calendar and contacts sync; PGP/S-MIME; mobile apps; macOS/Linux builds.
+- Undo Send (FR-36), Send Later (FR-42), Snooze (FR-37), Invite Calendar (FR-38), and Split View (FR-39) are in 1.0 scope.
+- Calendar **sync** (CalDAV/Graph) and contacts sync; PGP/S-MIME; mobile apps; macOS/Linux builds. Invite parsing + RSVP from mail is in scope (FR-38, D-055).
 - Team/shared inboxes; plugin ecosystem; theme marketplace.
 - Any server-side component, ever (including "anonymous telemetry").
 
@@ -62,8 +62,8 @@ Acceptance criteria (AC) are observable behaviors; each FR maps to a spec sectio
 
 ### A. Accounts & connections
 
-- **FR-1 Add account.** Users add accounts via provider presets (Gmail, Outlook.com, iCloud, Zoho, Yahoo) or manual IMAP/SMTP entry.
-  - AC: Adding Gmail with an app password completes a guided flow (with a link to Google's app-password page) and the inbox appears with a visible sync progress state; the account is listed in Settings → Accounts and can be removed with an explicit "also delete local data" choice.
+- **FR-1 Add account.** Users connect Gmail by default with a streamlined Email + App Password flow (with guided Google App Passwords instructions and link), or expand `Advanced Settings` for other providers (Outlook.com, iCloud, Zoho, Yahoo, Other IMAP), OAuth2 sign-in, and custom IMAP/SMTP settings.
+  - AC: Adding Gmail with an app password completes from the primary view (linking `https://myaccount.google.com/apppasswords`); `Advanced Settings` switches providers, runs OAuth, or customizes IMAP/SMTP host/port/TLS; accounts are customizable in `Settings → Appearance → Accounts` and removable cleanly (`remove_account`) from rail, banner, or Settings.
 - **FR-2 Credential storage.** All passwords, app passwords, and OAuth refresh tokens are stored in Windows Credential Manager; the SQLCipher DEK is DPAPI-wrapped.
   - AC: After adding an account, `cmdkey /list` shows a cracktivity generic credential; grepping the app data directory for the secret finds nothing; on a different Windows user account, the mail DB does not open.
 - **FR-3 Outlook.com OAuth.** Outlook.com connects via OAuth2 (XOAUTH2) with loopback redirect; refresh is automatic.
@@ -81,15 +81,15 @@ Acceptance criteria (AC) are observable behaviors; each FR maps to a spec sectio
   - AC: A message sent to the account from another client appears in the app within 60 s (IDLE provider) or ≤ 5 min (polling provider); marking read on the web reflects in the app within one sync cycle and vice versa.
 - **FR-8 Full offline mode.** Cached mail is readable and searchable offline; sends queue.
   - AC: With networking disabled, opening cached threads, searching, and composing works; queued mail sends automatically on reconnect; killing the app mid-sync never corrupts the store (next start resumes without user action).
-- **FR-9 Local + server search.** FTS5-backed local search over cached mail; optional server-side IMAP SEARCH extends results to uncached ranges.
-  - AC: A search over a 100k-message cache returns results in < 1 s; toggling "also search server" adds uncached results merged into the same list, clearly marked.
+- **FR-9 Local + server search.** FTS5-backed local search over cached mail; optional server-side IMAP SEARCH extends results to uncached ranges; unified header command/search bar supports contextual `#in:` scope auto-fill (`#in:all`, `#in:email`, `#in:inbox`, `#in:sent`, `#in:drafts`, `#in:archive`, `#in:trash`, `#in:spam`, `#in:settings`, `#in:commands`, `#in:accounts`) and `#from:`, `#unread`, `#important` via `#` autocomplete.
+  - AC: A search over a 100k-message cache returns results in < 1 s; toggling "also search server" adds uncached results merged into the same list, clearly marked; `#in:all` searches across all accounts and folders (tagging `[Trash]`/`[Spam]`/`[Sent]`/`[Archive]`/`[Drafts]`) while `#in:email` excludes Spam/Trash; opening search pre-fills the active mailbox/folder token and deletes it on one Backspace.
 - **FR-10 Attachments.** Attachment lists show name/type/size; saving works.
   - AC: A message with 3 attachments lists them; Save As works offline if the part is cached, otherwise downloads on demand with progress.
 
 ### C. Triage
 
-- **FR-11 Unified inbox & Important/Other.** A unified view and per-account views exist; incoming mail is auto-classified Important or Other on-device.
-  - AC: A seeded newsletter (with List-Unsubscribe, not addressed To: me) lands in Other; a personal reply to my thread lands in Important; moving a message to the other bucket updates the model for that sender/pattern, and a similar later message lands in the corrected bucket.
+- **FR-11 Unified inbox & Important/All.** A unified view and per-account views exist; incoming mail is auto-classified on-device and users switch cleanly between `Important` and `All` views.
+  - AC: A personal reply to my thread is marked Important; a seeded newsletter (with List-Unsubscribe, not addressed To: me) is excluded from `Important` and visible in `All`; toggling importance updates the model for that sender/pattern so similar later mail classifies accurately.
 - **FR-12 On-device classification.** Classification uses only local signals (headers, history, user corrections).
   - AC: With a network monitor active, classifying a batch of new mail produces zero external network calls.
 - **FR-13 Automated follow-ups.** Sent mail with no reply after N days (default 3, user-set 1/2/3/5/7) appears in a "Waiting for Reply" view with a one-click follow-up draft.
@@ -107,8 +107,8 @@ Acceptance criteria (AC) are observable behaviors; each FR maps to a spec sectio
   - AC: Killing the app mid-compose and restarting restores the draft; drafts survive offline; sending a draft removes it from Drafts.
 - **FR-18 Send via SMTP.** Sending uses the account's SMTP submission; a copy is saved to the provider's Sent folder via IMAP APPEND.
   - AC: A sent message appears in the provider's own Sent folder on the web; a send failure (bad password, offline) leaves the message in a retryable Outbox with the reason shown.
-- **FR-19 Remote content blocked by default.** HTML mail renders sanitized, with remote images blocked and links cleaned.
-  - AC: A seeded HTML mail with scripts/iframes/tracking pixels renders with no script execution and no external requests (verified by render log); "Show images" (per message) and "Always for this sender" both work; clicked links have `utm_*` parameters stripped.
+- **FR-19 Sanitized HTML & remote image loading.** HTML mail renders sanitized with links cleaned; non-tracker remote images load by default via the local privacy proxy (with an opt-out toggle in `Settings → Appearance`), while tracker pixels always remain blocked (`FR-15`).
+  - AC: A seeded HTML mail with scripts/iframes/tracking pixels renders with no script execution; non-tracker remote images auto-load unless `mail.auto_load_remote_images` is toggled `false` (in which case `"Load images"` per message and `"Always for this sender"` allow them); clicked links have `utm_*` parameters stripped.
 
 ### E. On-device AI
 
@@ -116,8 +116,8 @@ Acceptance criteria (AC) are observable behaviors; each FR maps to a spec sectio
   - AC: Fresh install shows the dialog exactly once; declining leaves zero model files on disk and no model processes; accepting starts the pinned-model download with progress, resumable after interruption, SHA-256-verified.
 - **FR-21 Thread summarization.** With AI enabled, any thread can be summarized on-device.
   - AC: The summary streams in incrementally; it works with networking fully disabled; it respects a ≤ 8k context budget (long threads are chunked); a regenerate action exists.
-- **FR-22 Reply drafting.** With AI enabled, the user can generate a reply draft from thread context plus a short instruction.
-  - AC: The draft streams into the composer as editable text; nothing is ever sent without the user's send action; with AI disabled the button is hidden, not merely erroring.
+- **FR-22 Draft & compose assist.** With AI enabled, the user can generate or rewrite email drafts both when replying to a thread and when composing a new message from scratch.
+  - AC: The composer exposes an inline AI assistant bar + rewrite/tone actions for both new messages and replies; drafts stream incrementally as editable text; nothing is ever sent without the user's send action; with AI disabled the user is offered a direct link to enable it in Settings.
 - **FR-23 Hardware tiering.** The app detects RAM/CPU and selects the model tier (LOW: Qwen2.5-1.5B, MID: Qwen3-1.7B, HIGH: Qwen3-4B-2507/Phi-4-mini); the user can override.
   - AC: Simulating an 8 GB machine selects Qwen3-1.7B with a Settings line explaining why; manual override persists and takes effect without app restart (model swap at next task).
 - **FR-24 BYO API keys.** OpenAI, Anthropic, and xAI keys can be configured as the engine for summarize/draft; keys live in Credential Manager.
@@ -136,8 +136,8 @@ Acceptance criteria (AC) are observable behaviors; each FR maps to a spec sectio
 
 - **FR-28 Notch dropdown panel.** A borderless top-center panel drops from the top edge: opens via tray left-click or global hotkey (default Ctrl+Shift+Space, configurable); hides on blur/Esc; absent from taskbar and Alt-Tab; usable during normal app usage.
   - AC: With a browser focused, the hotkey opens the panel above it; clicking elsewhere hides it; Alt-Tab list does not contain the panel; panel re-opens correctly after monitor resolution/DPI changes.
-- **FR-29 Main window.** Three-pane layout (accounts/folders · list · reader), system-following light/dark theme.
-  - AC: Switching Windows personalization to dark reflects in-app within 1 s; panes resize with sane minimums; last layout (sizes, selected view) restores on relaunch.
+- **FR-29 Main window.** Four-region shell (`AccountRail` with `All Inboxes` + `Calendar`, square account tiles, `+`, Settings → collapsible `AccountPane` folder pane → `MessageList` → `Reader` + `InviteCard`), Smart View folders (`Sent`, `Drafts`, `Archive`, `Spam`, `Trash`, plus `Waiting for Reply` and `Subscriptions`), unified single-column VS Code–style top search/command bar with inline `#in:` scope tokens, atomic `@fluentui/react-icons` iconography, crisp 2–4px rectangular geometry, Warm VS Code Dark+ (`#181715`/`#1F1D1B`/`#262421`/`#2C2926`, `#DDD8D0`, `#3A6B94`/`#6DA4D4`) & Warm Light parity themes, and an Antigravity-style Settings pop-out modal (`Appearance`, `General`, `Notifications`, `AI`, `MCP`, `Diagnostics` — one tab at a time).
+  - AC: Switching Windows personalization or theme choice reflects cleanly across all surfaces with verified WCAG AA contrast; unified search handles `#in:all`, `#in:email`/folder scopes, `#in:commands`, and `#in:settings` (opening the modal, switching tabs, scrolling, focusing, and highlighting the matched row); panes resize with sane minimums and last layout restores on relaunch.
 - **FR-30 Keyboard-first navigation.** j/k move, Enter open, e archive, r reply, c compose, u unread, s star, / search, ? shortcuts overlay, Ctrl+K command palette, Ctrl+1..9 accounts.
   - AC: Every listed action works in the main window and dropdown without mouse use; ? overlays the full cheat sheet with the active keymap label (cracktivity/Gmail-style selectable in Settings).
 - **FR-31 Tray.** Tray icon shows unread count badge; context menu: Open, Compose, Check all accounts, Settings, Quit.
@@ -151,6 +151,34 @@ Acceptance criteria (AC) are observable behaviors; each FR maps to a spec sectio
   - AC: Opening the DB file in a sqlite CLI without the key fails; deleting the Credential Manager entry makes the DB undecryptable and the app offers a clean re-sync rather than crashing.
 - **FR-34 Manual-first updates.** Update checking is OFF by default.
   - AC: Fresh install makes no update-related network calls; enabling "Check for updates" performs a check on demand; an available update shows release notes and applies via the signed updater flow.
+
+### I. Phase 11 additions (D-055, D-056)
+
+- **FR-35 Notifications.** Native Windows toasts for new mail with per-account mode (`All` / `Important only` / `Muted`), quiet hours, sound and privacy toggles, VIP sender overrides, batching (`>3` summary), inline `Archive` / `Mark read` actions, and thread-focus click.
+  - AC: Delivered only for incremental new inbox arrivals (`!rebaselined`, not first backfill); policy rules enforced by unit tests; live Windows Action Center visual/click behavior verified in owner manual QA.
+- **FR-36 Undo Send & From picker.** Sending holds the message locally for a configurable 0–30 s (`Settings → General → Undo Send delay`, default 10 s) with an interactive floating Undo toast that restores the composer; held messages survive crash/restart and flush once on relaunch; quitting with pending sends prompts `Send now & quit` / `Discard & quit` / `Cancel`. Composer includes a live `From` selector defaulting by `reply > account scope > last-used > first enabled`.
+  - AC: Canceling within the window returns the draft un-sent; expired queued drafts send once on restart; precedence and queue cancellation pass L1+L2 tests.
+- **FR-37 Snooze.** Users can snooze any thread via reader header clock button, row hover action, right-click menu, bulk action, or `h` shortcut using presets (`Later today 18:00`, `Tomorrow 8:00`, `This weekend Sat 9:00`, `Next week Mon 8:00`, `Someday`) or a plain-words time field (`"2h"`, `"fri 3pm"`, `"dec 24"`) obeying a `"workday starts at"` setting (default `08:00`) and a remembered `"Return early if someone replies"` toggle (default ON). Snoozed threads leave Inbox/Important, appear in the `Snoozed` smart view / Folder dropdown (never on the left rail), and resurface at the top marked unread with a `"Snoozed · back"` chip until opened or dismissed, plus a desktop toast and startup sweep for overdue snoozes. Storage is local-only (stated in picker help text).
+  - AC: Snoozed threads are excluded from Inbox while due; due threads resurface unread on scheduler tick or startup; an incoming reply clears the snooze early when `return_on_reply` is enabled; `"Snoozed · back"` chip stays visible until opened or dismissed; Undo toast reverses a snooze.
+- **FR-38 Calendar from invites.** Events come only from `.ics` / `text/calendar` parts in mail (RFC 5545/5546/6047, parsed via `calcard`): month grid with event dots + grouped agenda, Google/Outlook TZID handling, Meet/Zoom/Teams `Join` button, Yes/Maybe/No RSVP sending a real iMIP `REPLY` over SMTP, inline `InviteCard` inside `Reader`, and `Refresh` prefetching candidate un-downloaded invite bodies via `CONTENT-TYPE` headers.
+  - AC: SERIES updates, `SEQUENCE` ordering, `METHOD:CANCEL`, and inline/calendar RSVP verified in L1+L2 tests.
+
+### J. Split View, Productivity & Settings (2026-11-26 Change Plan)
+
+- **FR-39 Split view (up to 5 mailbox panes).** Dragging an account, folder, or thread row onto a pane edge (or `⊞` / `Ctrl+\`) enters Split Mode, hiding `AccountRail` and `AccountPane` and displaying 2–5 independent mailbox panes under a thin `GlobalBar`. Each pane owns its own Account ▾ + Folder ▾ dropdowns, search-in-pane, `⋯` menu, and `✕` close button; no tabs exist. At the 5-pane cap, dropping onto a pane replaces that pane's mailbox and shows a toast. Default presets: 2 side-by-side, 3 = 1 wide on top + 2 below, 4 = 2×2 grid, 5 = 2 on top + 3 below. Closing down to 1 pane returns to Normal mode; layout persists across restarts (IDs only). `Ctrl+F6` / `Ctrl+Shift+F6` cycles panes; shortcuts act on the focused pane; Calendar opens full-window over panes.
+  - AC: Dragging account/folder/thread splits; split mode hides rail + folder pane; per-pane Account/Folder dropdowns change only that pane; 3-pane default is 1 top + 2 bottom and 5-pane default is 2 top + 3 bottom; closing to 1 restores Normal mode; 5-pane cap replaces target with toast; `Ctrl+F6` cycles focus and shortcuts target the focused pane.
+- **FR-40 Per-account signatures.** Users configure a plain-text signature per account in `Settings → Accounts`; Composer appends `\n\n-- \n{signature}` and swaps signatures cleanly when switching `From`.
+  - AC: Signature persists per account in SQLCipher and updates automatically on `From` account switch without clobbering user text.
+- **FR-41 Message templates & variables.** Users manage reusable templates (`name`, `subject`, `body_text` with `{{variable}}` placeholders) in `Settings → Compose` and insert/substitute them in Composer.
+  - AC: Template CRUD persists in SQLCipher and pure `fillTemplate()` substitutes variables accurately.
+- **FR-42 Send Later.** Extending `drafts.send_after`, Composer provides a split Send button + shared plain-words time picker (`timeParse`) to schedule future sends; scheduled drafts can be inspected and unscheduled and flush via the background scheduler (including overdue startup policy).
+  - AC: Scheduling sets `send_after` beyond the Undo Send window, rejects invalid/past times, lists/unschedules scheduled drafts, and flushes due items once via scheduler.
+- **FR-43 Local mail rules.** Ordered per-account or global rules (`match_json` → `action_json`) evaluate on new arrivals during sync using `mail/actions` and record to `audit_log`, with a Settings UI and `"Test against inbox"` preview.
+  - AC: Rules match sender/subject/header conditions, apply actions on newly synced arrivals, log to `audit_log`, and preview safely without mutating.
+- **FR-44 Block sender & Screener.** Users can block senders (routing future arrivals to Archive or Trash without hard deletion) and screen first-time senders via `ScreenerView` (Approve / Archive / Block) without reusing the tracker `blocklist` table.
+  - AC: Blocked senders route automatically without deleting mail; first-time senders surface in Screener until approved or blocked.
+- **FR-45 Expanded Settings.** Settings is organized into canonical pages (`Accounts`, `Appearance`, `Layout`, `Reading`, `Compose`, `Inbox & rules`, `Notifications`, `Keyboard`, `Privacy`, `AI`, `MCP`, `Data`, `About`), adding list density, zoom/text size, reduce motion, sender avatars toggle, preview lines 0–3, mark-as-read delay, conversation view toggle, reply quote placement, default reply/reply-all, spell-check language, keymap remapping, `.mbox`/`.eml` export/import, encrypted DB backup/restore, default `mailto:` registration, and About/manual update check.
+  - AC: Every new setting persists with defaults matching existing behavior and splits cleanly into modular `src/main/settings/*.tsx` sections.
 
 ## 7. Non-functional requirements
 

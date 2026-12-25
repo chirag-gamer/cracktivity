@@ -8,6 +8,7 @@ import { useEffect, useState } from "react";
 import { Composer, type ComposerTarget } from "./main/Composer";
 import { MainApp } from "./main/MainApp";
 import { PanelApp } from "./panel/PanelApp";
+import { ErrorBoundary } from "./shared/ErrorBoundary";
 
 type WindowKind = "main" | "panel" | "composer";
 
@@ -75,5 +76,9 @@ export function App() {
       </div>
     );
   }
-  return <MainApp />;
+  return (
+    <ErrorBoundary fallbackTitle="Something went wrong">
+      <MainApp />
+    </ErrorBoundary>
+  );
 }

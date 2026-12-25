@@ -1,21 +1,19 @@
 /**
- * Toolbar: filter tabs (Important/Other/All, FR-11), search box (FR-9 local
- * FTS5), add-account entry (FR-1) and the offline banner (FR-5).
+ * Toolbar: filter tabs (Important/All, FR-11), add-account entry (FR-1),
+ * and connection status banner (FR-5).
  */
-import { useRef, useState } from "react";
 import {
-  CircleAlert,
-  Plus,
-  RefreshCw,
-  Search,
-  Sparkles,
-  TriangleAlert,
-  X,
-} from "lucide-react";
+  IconErrorCircle,
+  IconPanelLeft,
+  IconSearch,
+  IconSync,
+  IconWarning,
+} from "../shared/icons";
 import { S } from "../shared/strings";
-import { Avatar, BadgePill, IconButton, Kbd } from "../shared/ui";
+import { Avatar, BadgePill, IconButton } from "../shared/ui";
 import type {
   AccountStatus,
+  AccountSummary,
   ImportanceFilter,
   SearchRow,
   ThreadRow,
@@ -25,60 +23,101 @@ import { relativeTime, senderName } from "../shared/format";
 export interface ToolbarProps {
   filter: ImportanceFilter;
   onFilter: (f: ImportanceFilter) => void;
-  onSearch: (results: SearchRow[] | null) => void;
-  onAddAccount: () => void;
+  onSearch?: (results: SearchRow[] | null) => void;
   statuses: AccountStatus[];
-  /** FR-9 completion: extend results with server-side IMAP SEARCH. */
+  accounts?: AccountSummary[];
+  scopedAccountId?: number | null;
   alsoServer?: boolean;
   title?: string;
+  accountScopeLabel?: string;
+  onClearAccountScope?: () => void;
+  foldersCollapsed?: boolean;
+  onToggleFolders?: () => void;
+  showImportanceTabs?: boolean;
   threadCount?: number;
   unreadCount?: number;
   onSyncNow?: () => void;
+  onRetryStatus?: () => void;
+  onReauthAccount?: (accountId: number) => void;
+  onEditAccount?: (account: AccountSummary) => void;
+  onDisableAccount?: (accountId: number) => void;
+  onRemoveAccount?: (accountId: number, email: string) => void;
 }
 
 export function Toolbar({
   filter,
   onFilter,
   onSearch,
-  onAddAccount,
   statuses,
-  alsoServer,
+  accounts = [],
+  scopedAccountId = null,
   title = "Inbox",
+  accountScopeLabel,
+  onClearAccountScope,
+  foldersCollapsed,
+  onToggleFolders,
+  showImportanceTabs = true,
   threadCount,
   unreadCount,
   onSyncNow,
+  onRetryStatus,
+  onReauthAccount,
+  onEditAccount,
+  onDisableAccount,
+  onRemoveAccount,
 }: ToolbarProps) {
-  const [q, setQ] = useState("");
-  const searchSeqRef = useRef(0);
-  const offline = statuses.some((s) => s.state === "offline");
-  const authTrouble = statuses.some((s) => s.state === "auth_failed");
-  const syncing = statuses.some((s) => s.state === "syncing");
+  const enabledIds =
+    accounts.length > 0
+      ? new Set(accounts.filter((a) => a.enabled).map((a) => a.id))
+      : null;
 
-  const run = async (query: string) => {
-    const seq = ++searchSeqRef.current;
-    setQ(query);
-    if (!query.trim()) {
-      onSearch(null);
-      return;
-    }
-    try {
-      const { ipc } = await import("../shared/ipc");
-      const results = await ipc.searchMessages(query, alsoServer);
-      if (seq === searchSeqRef.current) {
-        onSearch(results);
-      }
-    } catch {
-      if (seq === searchSeqRef.current) {
-        onSearch([]);
-      }
-    }
-  };
+  const failingStatuses = statuses.filter((s) => {
+    if (enabledIds && !enabledIds.has(s.account_id)) return false;
+    if (scopedAccountId != null && s.account_id !== scopedAccountId) return false;
+    return s.state === "offline" || s.state === "auth_failed";
+  });
+
+  const authTrouble = failingStatuses.some(
+    (s) => s.state === "auth_failed" || s.kind === "auth",
+  );
+  const syncing = statuses.some((s) => {
+    if (enabledIds && !enabledIds.has(s.account_id)) return false;
+    if (scopedAccountId != null && s.account_id !== scopedAccountId) return false;
+    return s.state === "syncing";
+  });
 
   return (
     <div className="toolbar" data-testid="toolbar">
       <div className="toolbar-top-row">
         <div className="toolbar-title-group">
+          {foldersCollapsed && onToggleFolders && (
+            <IconButton
+              label={`${S.expandFolders} ([)`}
+              size="xs"
+              variant="subtle"
+              data-testid="folder-expand-btn"
+              onClick={onToggleFolders}
+            >
+              <IconPanelLeft size={14} />
+            </IconButton>
+          )}
           <h2 className="toolbar-view-title">{title}</h2>
+          {accountScopeLabel && (
+            <span className="toolbar-scope-label" title={`Filtered to ${accountScopeLabel}`}>
+              <span>{accountScopeLabel}</span>
+              {onClearAccountScope && (
+                <button
+                  type="button"
+                  className="toolbar-scope-reset"
+                  onClick={onClearAccountScope}
+                  title="Show across all accounts"
+                  aria-label="Show across all accounts"
+                >
+                  All
+                </button>
+              )}
+            </span>
+          )}
           {unreadCount !== undefined && unreadCount > 0 ? (
             <BadgePill variant="brand" size="xs">
               {unreadCount} unread
@@ -97,96 +136,120 @@ export function Toolbar({
               onClick={onSyncNow}
               className={syncing ? "is-spinning" : ""}
             >
-              <RefreshCw size={13} />
+              <IconSync size={13} />
             </IconButton>
           )}
-          <button
-            type="button"
-            className="link-button toolbar-add-btn"
-            onClick={onAddAccount}
-            data-testid="add-account"
-            title={S.addAccount}
-          >
-            <Plus size={13} />
-            <span>{S.addAccount}</span>
-          </button>
         </div>
       </div>
 
-      <div className="toolbar-row">
-        <div className="tabs" role="tablist" aria-label="Importance filter">
-          {(["important", "other", "all"] as const).map((f) => (
-            <button
-              type="button"
-              key={f}
-              role="tab"
-              aria-selected={filter === f}
-              className={`tab${filter === f ? " active" : ""}`}
-              onClick={() => {
-                onFilter(f);
-                void run("");
-              }}
-              data-testid={`filter-${f}`}
-            >
-              {f === "important" && (
-                <Sparkles size={11} className="tab-sparkle" aria-hidden="true" />
-              )}
-              <span>
-                {f === "important" ? S.important : f === "other" ? S.other : S.all}
-              </span>
-            </button>
-          ))}
+      {showImportanceTabs && (
+        <div className="toolbar-row">
+          <div className="tabs" role="tablist" aria-label="Importance filter">
+            {(["important", "all"] as const).map((f) => (
+              <button
+                type="button"
+                key={f}
+                role="tab"
+                aria-selected={filter === f}
+                className={`tab${filter === f ? " active" : ""}`}
+                onClick={() => {
+                  onFilter(f);
+                  onSearch?.(null);
+                }}
+                data-testid={`filter-${f}`}
+              >
+                <span>{f === "important" ? S.important : S.all}</span>
+              </button>
+            ))}
+          </div>
         </div>
-      </div>
+      )}
 
-      <div className="toolbar-search-row">
-        <div className="search-wrap">
-          <span className="search-icon-badge" aria-hidden="true">
-            <Search size={14} />
-          </span>
-          <input
-            type="search"
-            placeholder={S.search}
-            value={q}
-            onChange={(e) => void run(e.target.value)}
-            data-testid="search-input"
-            id="global-search"
-            aria-label={S.search}
-          />
-          {q ? (
-            <button
-              type="button"
-              className="search-clear-btn"
-              onClick={() => void run("")}
-              aria-label="Clear search"
-              title="Clear search"
-            >
-              <X size={12} />
-            </button>
-          ) : (
-            <Kbd size="xs" className="search-kbd-badge">
-              /
-            </Kbd>
-          )}
-        </div>
-      </div>
-
-      {(offline || authTrouble) && (
+      {failingStatuses.length > 0 && (
         <div
           role="status"
           data-testid="offline-banner"
           className={`toolbar-banner ${authTrouble ? "toolbar-banner--error" : "toolbar-banner--warning"}`}
         >
-          <span className="toolbar-banner__icon" aria-hidden="true">
-            {authTrouble ? (
-              <CircleAlert size={14} />
-            ) : (
-              <TriangleAlert size={14} />
-            )}
-          </span>
-          <span className="toolbar-banner__text">
-            {authTrouble ? S.authBanner : S.offlineBanner}
-          </span>
+          <div className="toolbar-banner__rows">
+            {failingStatuses.map((s) => {
+              const acc = accounts.find((a) => a.id === s.account_id);
+              const label = acc?.email ?? (failingStatuses.length > 1 ? `Account #${s.account_id}` : null);
+              const isAuth = s.state === "auth_failed" || s.kind === "auth";
+              const isConfig = s.kind === "config";
+              const msg = s.error?.trim();
+              const summary = label
+                ? `${label}: ${msg || (isAuth ? S.authBanner : S.offlineBanner)}`
+                : isAuth
+                  ? msg || S.authBanner
+                  : msg || S.offlineBanner;
+              return (
+                <div key={s.account_id} className="toolbar-banner__row">
+                  <span className="toolbar-banner__icon" aria-hidden="true">
+                    {isAuth ? (
+                      <IconErrorCircle size={14} />
+                    ) : (
+                      <IconWarning size={14} />
+                    )}
+                  </span>
+                  <span className="toolbar-banner__text" title={msg || summary}>
+                    {summary}
+                  </span>
+                  <div className="toolbar-banner__actions">
+                    {isAuth && acc?.auth_type === "oauth" && onReauthAccount ? (
+                      <button
+                        type="button"
+                        className="banner-action-btn"
+                        data-testid={`banner-reauth-${s.account_id}`}
+                        onClick={() => onReauthAccount(s.account_id)}
+                      >
+                        {S.oauthSignInAgain}
+                      </button>
+                    ) : !isConfig && (onRetryStatus ?? onSyncNow) ? (
+                      <button
+                        type="button"
+                        className="banner-action-btn"
+                        data-testid={`banner-retry-${s.account_id}`}
+                        onClick={() => (onRetryStatus ?? onSyncNow)?.()}
+                      >
+                        {S.bannerRetry}
+                      </button>
+                    ) : null}
+                    {acc && onEditAccount && (
+                      <button
+                        type="button"
+                        className="banner-action-btn"
+                        data-testid={`banner-edit-${s.account_id}`}
+                        onClick={() => onEditAccount(acc)}
+                      >
+                        {S.bannerEdit}
+                      </button>
+                    )}
+                    {onDisableAccount && (
+                      <button
+                        type="button"
+                        className="banner-action-btn"
+                        data-testid={`banner-disable-${s.account_id}`}
+                        onClick={() => onDisableAccount(s.account_id)}
+                      >
+                        {S.bannerDisable}
+                      </button>
+                    )}
+                    {onRemoveAccount && (
+                      <button
+                        type="button"
+                        className="banner-action-btn"
+                        data-testid={`banner-remove-${s.account_id}`}
+                        onClick={() => onRemoveAccount(s.account_id, acc?.email ?? `#${s.account_id}`)}
+                      >
+                        {S.bannerRemove}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         </div>
       )}
     </div>
@@ -212,7 +275,7 @@ export function SearchResults({
         <div className="pane-list empty">
           <div className="empty-state-inner">
             <div className="empty-icon-tile">
-              <Search size={18} />
+              <IconSearch size={18} />
             </div>
             <div className="empty-title">{S.noMatches}</div>
             <div className="empty-subtitle">
@@ -241,6 +304,7 @@ export function SearchResults({
                 unread_count: r.unread ? 1 : 0,
                 starred: false,
                 importance: null,
+                muted: false,
               })
             }
           >
